@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 APP=Lyrics.app
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" Lyrics.swift -o "$APP/Contents/MacOS/Lyrics"
+mkdir -p "$APP/Contents/Resources" && cp AppIcon.icns "$APP/Contents/Resources/"   # made from icon.png (1024px)
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -12,7 +13,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>Lyrics</string>
   <key>CFBundleExecutable</key><string>Lyrics</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.4</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleShortVersionString</key><string>0.2.5</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Lyrics reads what Music, Spotify or your browser is playing to show synced lyrics.</string>
 </dict></plist>
