@@ -23,7 +23,8 @@ Small personal app; prioritize what makes syncing easier and fixes rough edges.
 ## Maintenance
 - [ ] **Intel support** (universal build)
 - [ ] **Firefox / Arc** support (only if someone asks)
-- [ ] **Apple Developer ID** ($99/yr): no permission re-prompts after updates, no "unverified developer" warning
+
+Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc signed: first launch needs right-click → Open, and each update re-asks for Music/browser permission.
 
 ## Done
 - [x] Synced lyrics for Apple Music, Spotify, YouTube (LRCLIB)
