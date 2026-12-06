@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import CryptoKit
 import CoreImage
+import Combine
 
 // MARK: - Data
 
@@ -393,6 +394,7 @@ struct Blur: NSViewRepresentable {
 struct ContentView: View {
     @StateObject var m = Model()
     @AppStorage("onTop") var onTop = true
+    @AppStorage("textScale") var textScale = 1.0
     @State var editor: Editor?
     @State var previewing = false
 
@@ -531,7 +533,7 @@ struct ContentView: View {
             if let e = editor, !previewing {
                 EditorView(e: e, m: m, close: { editor = nil }, preview: { m.preview(e.lrc); previewing = true })
             } else {
-                lyricsBody(size: 22, vPad: 200)
+                lyricsBody(size: 22 * textScale, vPad: 200)
             }
 
             if m.track != nil { Controls(m: m, spaceKey: editor == nil || previewing).padding(.horizontal, 16).padding(.vertical, 10) }
@@ -554,7 +556,7 @@ struct ContentView: View {
             }
             .frame(width: side)
             .frame(maxWidth: .infinity)
-            lyricsBody(size: 34, vPad: s.height * 0.4)
+            lyricsBody(size: 34 * textScale, vPad: s.height * 0.4)
                 .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 56)
@@ -682,8 +684,13 @@ func marqueeOffset(elapsed: Double, travel: CGFloat, speed: CGFloat, pause: Doub
     return -CGFloat(x)
 }
 
+/// Lyrics text size, as a multiple of 22pt (window) / 34pt (full screen).
+let textScales = 0.7...1.6
+func clampScale(_ v: Double) -> Double { (min(max(v, textScales.lowerBound), textScales.upperBound) * 10).rounded() / 10 }
+
 struct SettingsView: View {
     @AppStorage("globalOffset") private var global = 0.0
+    @AppStorage("textScale") private var textScale = 1.0
     func set(_ v: Double) { global = (min(max(v, -2), 2) * 100).rounded() / 100 }
 
     var body: some View {
@@ -700,6 +707,19 @@ struct SettingsView: View {
                 Slider(value: Binding(get: { global }, set: { set($0) }), in: -2...2)
                 Text("+ shows lyrics later. Use it when lyrics run early on every song, like the delay from Bluetooth or AirPods (try +0.20). For one song, use − / + under the player; that's added on top.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Section {
+                LabeledContent("Lyrics text size") {
+                    HStack(spacing: 4) {
+                        Text("\(Int((textScale * 100).rounded()))%").monospacedDigit().frame(width: 48)
+                        Button("Reset") { textScale = 1 }.disabled(textScale == 1)
+                    }
+                }
+                Slider(value: Binding(get: { textScale }, set: { textScale = clampScale($0) }), in: textScales) {
+                    EmptyView()
+                } minimumValueLabel: { Image(systemName: "textformat.size.smaller") } maximumValueLabel: { Image(systemName: "textformat.size.larger") }
+                Text("Also in the View menu: ⌘= bigger, ⌘− smaller, ⌘0 default.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -835,6 +855,8 @@ struct Controls: View {
 }
 
 struct LyricsApp: App {
+    @AppStorage("textScale") var textScale = 1.0
+
     var body: some Scene {
         WindowGroup { ContentView() }
             .windowStyle(.hiddenTitleBar)
@@ -842,6 +864,14 @@ struct LyricsApp: App {
             .commands {
                 CommandGroup(after: .appInfo) {
                     Button("Check for Updates…") { Task { await Updater.shared.check(manual: true) } }
+                }
+                CommandGroup(before: .toolbar) {
+                    Button("Bigger Text") { textScale = clampScale(textScale + 0.1) }.keyboardShortcut("=")
+                        .disabled(textScale >= textScales.upperBound)
+                    Button("Smaller Text") { textScale = clampScale(textScale - 0.1) }.keyboardShortcut("-")
+                        .disabled(textScale <= textScales.lowerBound)
+                    Button("Default Text Size") { textScale = 1 }.keyboardShortcut("0")
+                    Divider()
                 }
             }
         Settings { SettingsView() }
@@ -904,27 +934,66 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
     return d
 }
 
+/// An unfinished sync, saved as you go so it survives quitting or a crash. One per song (Track.key).
+struct Draft: Codable, Equatable {
+    var phase: Editor.Phase
+    var text: String
+    var lines: [String]
+    var stamps: [Double]
+    var title, artist, album: String
+    var saved = Date()
+}
+
+/// Drafts older than 30 days are dropped.
+func freshDrafts(_ d: [String: Draft], now: Date = Date()) -> [String: Draft] {
+    d.filter { now.timeIntervalSince($0.value.saved) < 30 * 86400 }
+}
+
+enum Drafts {
+    static let key = "editorDrafts"
+    static func all() -> [String: Draft] {
+        let d = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([String: Draft].self, from: $0) }
+        return freshDrafts(d ?? [:])
+    }
+    static func set(_ k: String, _ d: Draft?) {
+        var a = all(); a[k] = d
+        UserDefaults.standard.set(try? JSONEncoder().encode(a), forKey: key)
+    }
+}
+
 @MainActor final class Editor: ObservableObject {
-    enum Phase { case text, sync, review }
+    enum Phase: String, Codable { case text, sync, review }
     @Published var phase = Phase.text
-    @Published var text: String
+    @Published var text = ""
     @Published var lines: [String] = []
     @Published var stamps: [Double] = []   // stamps[i] = start time of lines[i]; count = lines synced so far
     @Published var fixing: Int?            // re-stamping one line from review
     @Published var selected: Int?          // last nudged line in review; ←/→ nudge it (else the playing line)
-    @Published var title: String
-    @Published var artist: String
-    @Published var album: String
+    @Published var title = ""
+    @Published var artist = ""
+    @Published var album = ""
+    @Published var restored: Date?         // opened from a saved draft (shows a banner with Discard)
     @Published var status = ""
     @Published var busy = false
     @Published var published = false
     let track: Track                       // frozen: the song this sync belongs to
     let m: Model
 
+    private var fresh: Draft!              // the state the editor opened in; a draft equal to it isn't kept
+    private var autosave: AnyCancellable?
+
     init(_ m: Model) {
         self.m = m
         track = m.track!
+        seed()
+        fresh = snapshot
+        if let d = Drafts.all()[track.key] { use(d); restored = d.saved }
+        autosave = objectWillChange.debounce(for: .seconds(0.5), scheduler: RunLoop.main).sink { [weak self] _ in self?.saveDraft() }
+    }
+
+    private func seed() {
         title = track.title; artist = track.artist; album = track.album
+        phase = .text; lines = []; stamps = []; fixing = nil; selected = nil
         guard !m.lines.isEmpty else { text = m.plain ?? ""; return }
         // Song already has synced lyrics: open in review with its timings (plus any −/+ shift the player had),
         // so you can tweak lines instead of resyncing. "Start over" still resyncs from scratch.
@@ -934,6 +1003,20 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
         stamps = m.lines.map { max(0, $0.time + m.offset) }
         phase = .review
     }
+
+    var snapshot: Draft { Draft(phase: phase, text: text, lines: lines, stamps: stamps, title: title, artist: artist, album: album) }
+
+    private func use(_ d: Draft) {
+        (phase, text, lines, stamps, title, artist, album) = (d.phase, d.text, d.lines, d.stamps, d.title, d.artist, d.album)
+    }
+
+    private func saveDraft() {
+        guard !published else { return }
+        var d = snapshot; d.saved = fresh.saved
+        Drafts.set(track.key, d == fresh ? nil : snapshot)
+    }
+
+    func discardDraft() { Drafts.set(track.key, nil); restored = nil; status = ""; seed() }
 
     var idx: Int { fixing ?? stamps.count }
     var playingLine: Int { stamps.lastIndex { $0 <= m.position - m.global } ?? -1 }
@@ -1046,6 +1129,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
                 status = "Publishing…"
                 _ = try await lrclibPost("publish", body: body, token: "\(p):\(nonce)")
                 published = true
+                Drafts.set(track.key, nil)
                 status = "Published to LRCLIB ✓"
                 m.useLyrics(key: track.key, synced: lrc, plain: plainText)
             } catch { status = "Publish failed: \(error.localizedDescription)" }
@@ -1099,6 +1183,12 @@ struct EditorView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
+                if let r = e.restored {
+                    Label("Draft from \(r.formatted(.relative(presentation: .named)))", systemImage: "clock.arrow.circlepath")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Discard") { e.discardDraft() }.controlSize(.small)
+                        .help("Throw away this draft and start from the song's current lyrics")
+                }
                 Spacer()
                 Button { showTips.toggle() } label: { Label("Style tips", systemImage: "questionmark.circle") }
                     .buttonStyle(.borderless).font(.caption)
@@ -1477,6 +1567,11 @@ func selfTest() {
     precondition(abs(marqueeOffset(elapsed: 5.3, travel: 100, speed: 50, pause: 3) + 99.375) < 0.001) // easing out
     let a = marqueeOffset(elapsed: 4.0, travel: 100, speed: 50, pause: 3), b = marqueeOffset(elapsed: 4.1, travel: 100, speed: 50, pause: 3)
     precondition(abs((a - b) - 5) < 0.001)                                                   // cruising: exactly 50/s, no peak
+    precondition(clampScale(1.0 + 0.1) == 1.1 && clampScale(0.6) == 0.7 && clampScale(1.65) == 1.6 && clampScale(0.7 + 0.1 + 0.1) == 0.9)
+    let old = Draft(phase: .sync, text: "a", lines: ["a"], stamps: [1.5], title: "T", artist: "A", album: "", saved: Date(timeIntervalSinceNow: -31 * 86400))
+    var new = old; new.saved = Date(); new.phase = .review
+    precondition(freshDrafts(["old": old, "new": new]).keys.sorted() == ["new"])
+    precondition(try! JSONDecoder().decode(Draft.self, from: JSONEncoder().encode(new)) == new)   // survives a save
     precondition(isNewer("v0.3.0", than: "0.2.0") && isNewer("0.10.0", than: "0.9.1") && isNewer("1.0", than: "0.9.9"))
     precondition(!isNewer("v0.2.0", than: "0.2.0") && !isNewer("0.2", than: "0.2.0") && !isNewer("0.1.9", than: "0.2.0"))
     print("all tests passed")
