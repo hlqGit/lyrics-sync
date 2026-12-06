@@ -5,12 +5,10 @@ Small personal app; prioritize what makes syncing easier and fixes rough edges.
 ## Next up
 
 ## Quick wins
-- [ ] **"My synced songs" list**: songs you published, with LRCLIB links, to revisit or re-edit
 
 ## Lyrics coverage
 - [ ] **Fallback sources** when LRCLIB misses: NetEase, Musixmatch (like the `syncedlyrics` tool)
 - [ ] **Open / drag in `.lrc` files**: load into the editor
-- [ ] **Offline cache**: save found lyrics to disk
 
 ## Bigger features
 - [ ] **Word-by-word karaoke**: per-word highlighting; LRCLIB supports word sync; editor taps per word
@@ -32,3 +30,4 @@ Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc
 - [x] App icon (0.2.5)
 - [x] Settings window with an all-songs offset; per-song offset remembered; bigger buttons, scrolling titles, faded lyric edges (0.2.6)
 - [x] Text size control and autosaved editor drafts (0.3.0)
+- [x] My Synced Songs window, offline lyrics cache, optional-feature toggles, sharper art, YouTube title/artist fix (0.3.1)

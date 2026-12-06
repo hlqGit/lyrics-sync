@@ -12,7 +12,23 @@ struct Track: Equatable {
     var source: String   // display name
     var app: String      // bundle id, used for seeking/controls
     var artURL = ""      // from Spotify / YouTube; empty → iTunes Search lookup
+    var swappable = false   // YouTube "X - Y" title: might be "Song - Artist" instead of "Artist - Song"
     var key: String { "\(artist)|\(title)".lowercased() }
+    var swapped: Track { var t = self; (t.title, t.artist, t.swappable) = (artist, title, false); return t }
+}
+
+/// Loose name match: case and punctuation ignored, and one may contain the other ("Evil" ~ "Evil Neuro").
+func sameName(_ a: String, _ b: String) -> Bool {
+    let n = { (s: String) in s.lowercased().filter { $0.isLetter || $0.isNumber } }
+    let x = n(a), y = n(b)
+    return !x.isEmpty && !y.isEmpty && (x.contains(y) || y.contains(x))
+}
+
+/// True when LRCLIB results only know this song the other way round (title and artist swapped).
+func shouldSwap(_ results: [(track: String, artist: String)], title: String, artist: String) -> Bool {
+    let asIs = results.contains { sameName($0.track, title) && sameName($0.artist, artist) }
+    let flipped = results.contains { sameName($0.track, artist) && sameName($0.artist, title) }
+    return flipped && !asIs
 }
 
 struct Line: Identifiable { let id: Int; let time: Double; let text: String }
@@ -50,7 +66,7 @@ func ytTrack(title: String, channel: String, album: String, duration: Double, ap
     let t = clean(title)
     if let r = t.range(of: " - ") ?? t.range(of: " – ") ?? t.range(of: " — ") {
         return Track(title: clean(String(t[r.upperBound...])), artist: String(t[..<r.lowerBound]),
-                     album: album, duration: duration, source: source, app: app)
+                     album: album, duration: duration, source: source, app: app, swappable: true)
     }
     let a = channel.replacingOccurrences(of: #"\s*-\s*Topic$|VEVO$"#, with: "", options: .regularExpression)
     return Track(title: t, artist: a, album: album, duration: duration, source: source, app: app)
@@ -183,6 +199,20 @@ func artTintHSB(_ img: NSImage) -> (h: CGFloat, s: CGFloat, b: CGFloat)? {
     return (h, min(s * 1.3, 0.55), 0.92)
 }
 
+/// Sharpest version first. YouTube hands over its 320×180 `hqdefault` thumbnail (≈180px once cropped square);
+/// `maxresdefault` is 1280×720 but not every video has one, so the original stays as the fallback.
+func artCandidates(_ u: String) -> [String] {
+    guard u.contains("i.ytimg.com/vi/"), let r = u.range(of: #"/vi/[^/]+/"#, options: .regularExpression) else { return [u] }
+    return ["https://i.ytimg.com" + u[r] + "maxresdefault.jpg", u]
+}
+
+/// Download an image; nil on any error status (a missing maxresdefault is a 404 with a placeholder image).
+func fetchImage(_ u: String) async -> NSImage? {
+    guard let url = URL(string: u), let (d, resp) = try? await URLSession.shared.data(from: url),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return NSImage(data: d)
+}
+
 /// Album art URL via the public iTunes Search API (no key) when the player doesn't give one.
 func itunesArt(_ t: Track) async -> String? {
     var c = URLComponents(string: "https://itunes.apple.com/search")!
@@ -190,7 +220,7 @@ func itunesArt(_ t: Track) async -> String? {
     struct R: Decodable { struct I: Decodable { let artworkUrl100: String? }; let results: [I] }
     guard let (d, _) = try? await URLSession.shared.data(from: c.url!),
           let u = (try? JSONDecoder().decode(R.self, from: d))?.results.first?.artworkUrl100 else { return nil }
-    return u.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+    return u.replacingOccurrences(of: "100x100bb", with: "1200x1200bb")   // full screen shows art ~840px wide
 }
 
 // MARK: - Lyrics (LRCLIB)
@@ -200,7 +230,31 @@ func activeLine(_ lines: [Line], position: Double, offset: Double) -> Int {
     lines.lastIndex { $0.time + offset <= position } ?? -1
 }
 
-struct LR: Decodable { let duration: Double?; let syncedLyrics: String?; let plainLyrics: String? }
+struct LR: Codable { var id: Int? = nil; var trackName: String? = nil; var artistName: String? = nil; let duration: Double?; let syncedLyrics: String?; let plainLyrics: String? }
+
+/// Found lyrics saved to disk (Settings → Offline), one JSON file per song, so replays load instantly and offline.
+enum DiskCache {
+    static var on: Bool { UserDefaults.standard.object(forKey: "offlineCache") as? Bool ?? true }
+    static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Lyrics/Cache", isDirectory: true)
+    static func url(_ key: String) -> URL {
+        dir.appendingPathComponent(SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".json")
+    }
+    static func get(_ key: String) -> LR? {
+        guard on, let d = try? Data(contentsOf: url(key)) else { return nil }
+        return try? JSONDecoder().decode(LR.self, from: d)
+    }
+    static func put(_ key: String, _ r: LR) {
+        guard on, let d = try? JSONEncoder().encode(r) else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? d.write(to: url(key), options: .atomic)
+    }
+    static func stats() -> (songs: Int, bytes: Int) {
+        let fs = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return (fs.count, fs.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) })
+    }
+    static func clear() { try? FileManager.default.removeItem(at: dir) }
+}
 
 func lrclib(_ path: String, _ q: [String: String]) async -> Data? {
     var c = URLComponents(string: "https://lrclib.net/api/" + path)!
@@ -258,6 +312,7 @@ func fetchLyrics(_ t: Track) async -> LR? {
     // asked for until the player confirms it, or this deadline passes.
     private var expect: (playing: Bool, until: Date)?
     private var cache: [String: LR?] = [:]
+    private var swaps: Set<String> = []   // keys of YouTube tracks LRCLIB knows as "Song - Artist"; shown swapped
     private var stash: (lines: [Line], plain: String?, offset: Double)?   // real lyrics, saved during a draft preview
 
     /// Show a draft in the main view; `endPreview` puts the real lyrics back.
@@ -295,12 +350,13 @@ func fetchLyrics(_ t: Track) async -> LR? {
         if let e = expect {
             if (r != nil) == e.playing || Date() > e.until { expect = nil } else { return }   // player hasn't caught up yet
         }
-        guard let (t, pos, x) = r else {      // paused / nothing: freeze, keep lyrics on screen
+        guard case (var t, let pos, let x)? = r else {      // paused / nothing: freeze, keep lyrics on screen
             if playing { basePos = position; playing = false }
             return
         }
         basePos = pos; baseAt = Date(); playing = true
         if extras != x { extras = x }
+        if swaps.contains(t.key) { t = t.swapped }
         if track?.key != t.key { track = t; load(t) }
     }
 
@@ -309,23 +365,50 @@ func fetchLyrics(_ t: Track) async -> LR? {
         offset = (UserDefaults.standard.dictionary(forKey: "songOffsets") as? [String: Double])?[t.key] ?? 0
         stash = nil   // song changed mid-preview: don't restore the old song's lyrics later
         status = "Searching lyrics…"
+        guard t.swappable else { loadContent(t); return }
+        // "Neurotoxin - Evil" is Song - Artist; ask LRCLIB which way round it knows the song before showing it.
         Task {
-            let u = t.artURL.isEmpty ? await itunesArt(t) : t.artURL
-            guard let u, let url = URL(string: u), let (d, _) = try? await URLSession.shared.data(from: url),
-                  track?.key == t.key else { return }
-            art = NSImage(data: d)
+            var r: [LR] = []
+            if let d = await lrclib("search", ["q": "\(t.artist) \(t.title)"]) { r = (try? JSONDecoder().decode([LR].self, from: d)) ?? [] }
+            guard track?.key == t.key else { return }
+            if shouldSwap(r.map { ($0.trackName ?? "", $0.artistName ?? "") }, title: t.title, artist: t.artist) {
+                swaps.insert(t.key); track = t.swapped
+                // An offset set before the swap was saved under the old order; one saved since wins.
+                if let o = (UserDefaults.standard.dictionary(forKey: "songOffsets") as? [String: Double])?[t.swapped.key] { offset = o }
+                loadContent(t.swapped)
+            } else { loadContent(t) }
+        }
+    }
+
+    private func loadContent(_ t: Track) {
+        Task {
+            guard let u = t.artURL.isEmpty ? await itunesArt(t) : t.artURL else { return }
+            var img: NSImage?
+            for c in artCandidates(u) where img == nil { img = await fetchImage(c) }
+            guard let img, track?.key == t.key else { return }
+            art = img
             artTint = art.flatMap(artTintHSB).map { Color(hue: $0.h, saturation: $0.s, brightness: $0.b) }
         }
         Task {
-            let r: LR?
             // Only hits are cached, so lyrics published mid-session show up next time the song plays.
-            if let c = cache[t.key] { r = c } else { r = await fetchLyrics(t); if r != nil { cache[t.key] = r } }
-            guard track?.key == t.key else { return }
-            lines = r?.syncedLyrics.map(parseLRC) ?? []
-            sourcePlain = r?.plainLyrics
-            plain = lines.isEmpty ? r?.plainLyrics : nil
-            status = r == nil ? "No lyrics found for \(t.artist) – \(t.title)" : ""
+            let mem = cache[t.key] ?? nil
+            let disk = mem == nil ? DiskCache.get(t.key) : nil
+            if let r = mem ?? disk { show(r, for: t) }
+            guard mem == nil else { return }
+            // First play this session: ask LRCLIB even if the saved copy is showing, so edits still come through.
+            guard let r = await fetchLyrics(t) else { if disk == nil { show(nil, for: t) }; return }
+            cache[t.key] = r; DiskCache.put(t.key, r)
+            let changed = r.syncedLyrics != disk?.syncedLyrics || r.plainLyrics != disk?.plainLyrics
+            if disk == nil || (changed && stash == nil) { show(r, for: t) }   // don't swap lyrics under a draft preview
         }
+    }
+
+    private func show(_ r: LR?, for t: Track) {
+        guard track?.key == t.key else { return }
+        lines = r?.syncedLyrics.map(parseLRC) ?? []
+        sourcePlain = r?.plainLyrics
+        plain = lines.isEmpty ? r?.plainLyrics : nil
+        status = r == nil ? "No lyrics found for \(t.artist) – \(t.title)" : ""
     }
 
     private func tick() {
@@ -343,7 +426,8 @@ func fetchLyrics(_ t: Track) async -> LR? {
 
     /// Show freshly made lyrics right away (and cache them) without waiting for LRCLIB.
     func useLyrics(key: String, synced: String, plain: String) {
-        cache[key] = LR(duration: track?.duration, syncedLyrics: synced, plainLyrics: plain)
+        let r = LR(duration: track?.duration, syncedLyrics: synced, plainLyrics: plain)
+        cache[key] = r; DiskCache.put(key, r)
         guard track?.key == key else { return }
         lines = parseLRC(synced); self.plain = nil; sourcePlain = plain; status = ""
     }
@@ -412,7 +496,7 @@ struct ContentView: View {
         .onAppear {
             setupWindows()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { setupWindows() }   // after SwiftUI's own window setup
-            Task { await Updater.shared.check() }
+            if UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true { Task { await Updater.shared.check() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in setupWindows() }
         .onChange(of: onTop) { _, _ in setupWindows() }
@@ -635,6 +719,7 @@ struct HitLabel: View {
 /// One line of text; if it doesn't fit, it scrolls by every few seconds like Apple Music instead of ending in "…".
 struct Marquee: View {
     let text: String
+    @AppStorage("scrollTitles") private var scrolls = true   // Settings: off = plain "…" truncation
     @State private var textW: CGFloat = 0
     @State private var start = Date()
     let gap: CGFloat = 40, speed: CGFloat = 30, pause = 3.0
@@ -644,7 +729,7 @@ struct Marquee: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
                 GeometryReader { g in
-                    if textW <= g.size.width + 0.5 {
+                    if !scrolls || textW <= g.size.width + 0.5 {
                         Text(text).lineLimit(1)
                     } else {
                         TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in
@@ -691,6 +776,10 @@ func clampScale(_ v: Double) -> Double { (min(max(v, textScales.lowerBound), tex
 struct SettingsView: View {
     @AppStorage("globalOffset") private var global = 0.0
     @AppStorage("textScale") private var textScale = 1.0
+    @AppStorage("offlineCache") private var offline = true
+    @AppStorage("autoUpdateCheck") private var autoUpdate = true
+    @AppStorage("scrollTitles") private var scrollTitles = true
+    @State private var cache = DiskCache.stats()
     func set(_ v: Double) { global = (min(max(v, -2), 2) * 100).rounded() / 100 }
 
     var body: some View {
@@ -721,8 +810,25 @@ struct SettingsView: View {
                 Text("Also in the View menu: ⌘= bigger, ⌘− smaller, ⌘0 default.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Optional features") {
+                Toggle("Save lyrics for offline use", isOn: $offline)
+                LabeledContent {
+                    Button("Clear") { DiskCache.clear(); cache = DiskCache.stats() }.disabled(cache.songs == 0)
+                } label: {
+                    Text("Songs played before load instantly, even without internet.")
+                    Text("\(cache.songs) songs, \(ByteCountFormatter.string(fromByteCount: Int64(cache.bytes), countStyle: .file))")
+                }
+                Toggle("Scroll long song titles", isOn: $scrollTitles)
+                Toggle("Check for updates automatically", isOn: $autoUpdate)
+                LabeledContent {
+                    Button("Check Now") { Task { await Updater.shared.check(manual: true) } }
+                } label: {
+                    Text("Looks for a new version on GitHub when the app opens.")
+                }
+            }
         }
         .formStyle(.grouped)
+        .onAppear { cache = DiskCache.stats() }
         .frame(width: 420)
     }
 }
@@ -873,7 +979,10 @@ struct LyricsApp: App {
                     Button("Default Text Size") { textScale = 1 }.keyboardShortcut("0")
                     Divider()
                 }
+                CommandGroup(before: .windowList) { SyncedSongsCommand(); Divider() }
             }
+        Window("My Synced Songs", id: "synced") { SyncedSongsView() }
+            .defaultSize(width: 420, height: 480)
         Settings { SettingsView() }
     }
 }
@@ -1130,6 +1239,8 @@ enum Drafts {
                 _ = try await lrclibPost("publish", body: body, token: "\(p):\(nonce)")
                 published = true
                 Drafts.set(track.key, nil)
+                SyncedSongs.add(SyncedSong(title: title, artist: artist, album: album, duration: track.duration, app: track.app,
+                                           artURL: track.artURL.isEmpty ? nil : track.artURL, lrc: lrc))
                 status = "Published to LRCLIB ✓"
                 m.useLyrics(key: track.key, synced: lrc, plain: plainText)
             } catch { status = "Publish failed: \(error.localizedDescription)" }
@@ -1324,7 +1435,6 @@ struct EditorView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { e.fix(i) }
                                 .contextMenu { lineMenu(i) }
-                                .help("Click to re-sync, right-click to edit")
                         }
                     }
                 }
@@ -1412,6 +1522,134 @@ struct TipsView: View {
             .padding(16)
         }
         .frame(width: 340, height: 420)
+    }
+}
+
+// MARK: - My synced songs
+
+/// A song you published from the editor, to revisit or re-edit later. LRCLIB has no accounts, so this list is local.
+struct SyncedSong: Codable, Identifiable, Equatable {
+    var title, artist, album: String
+    var duration: Double
+    var app: String                  // player it was synced from
+
+    var date = Date()
+    var artURL: String?              // from Spotify/YouTube; nil → iTunes lookup
+    var lrc: String?                 // exactly what was published, to notice if someone replaces it on LRCLIB
+    var id: String { "\(artist)|\(title)".lowercased() }
+}
+
+/// Newest first; publishing a song again moves it to the top instead of adding a duplicate.
+func addingSong(_ list: [SyncedSong], _ s: SyncedSong) -> [SyncedSong] { [s] + list.filter { $0.id != s.id } }
+
+enum SyncedSongs {
+    static let key = "syncedSongs"
+    static func decode(_ d: Data) -> [SyncedSong] { (try? JSONDecoder().decode([SyncedSong].self, from: d)) ?? [] }
+    static func save(_ l: [SyncedSong]) { UserDefaults.standard.set(try? JSONEncoder().encode(l), forKey: key) }
+    static func add(_ s: SyncedSong) { save(addingSong(decode(UserDefaults.standard.data(forKey: key) ?? Data()), s)) }
+}
+
+/// What LRCLIB has now for exactly this title/artist/album/duration (what players using it get).
+func lrclibNow(_ s: SyncedSong) async -> LR? {
+    let q = ["track_name": s.title, "artist_name": s.artist, "album_name": s.album, "duration": String(Int(s.duration.rounded()))]
+    guard let d = await lrclib("get", q) else { return nil }
+    return try? JSONDecoder().decode(LR.self, from: d)
+}
+
+/// How many of our lines differ from theirs (text, or timing by more than 0.05s), plus lines added or removed.
+func linesChanged(ours: String, theirs: String) -> Int {
+    let a = parseLRC(ours), b = parseLRC(theirs)
+    return zip(a, b).filter { $0.text != $1.text || abs($0.time - $1.time) > 0.05 }.count + abs(a.count - b.count)
+}
+
+/// The song's page on lrclib.net (looked up by exact title/artist/album/duration), else an LRCLIB search.
+func openOnLRCLIB(_ s: SyncedSong) async {
+    if let id = await lrclibNow(s)?.id {
+        NSWorkspace.shared.open(URL(string: "https://lrclib.net/tracks/\(id)")!)
+    } else if let k = "\(s.artist) \(s.title)".addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+        NSWorkspace.shared.open(URL(string: "https://lrclib.net/search/\(k)")!)
+    }
+}
+
+struct SyncedSongsView: View {
+    @AppStorage(SyncedSongs.key) private var raw = Data()
+
+    var body: some View {
+        let songs = SyncedSongs.decode(raw)
+        Group {
+            if songs.isEmpty {
+                Text("Songs you publish from the sync editor show up here.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(songs) { s in
+                    SyncedSongRow(s: s)
+                    .contextMenu {
+                        Button("Remove from List", role: .destructive) { SyncedSongs.save(songs.filter { $0.id != s.id }) }
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 360, minHeight: 240)
+    }
+}
+
+struct SyncedSongRow: View {
+    let s: SyncedSong
+    @State private var art: NSImage?
+    @State private var changed: Int?     // lines that differ from what you published; -1 = gone from LRCLIB
+    static var arts: [String: NSImage] = [:]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Group {
+                if let art { Image(nsImage: art).resizable().aspectRatio(contentMode: .fill) }
+                else { Image(systemName: "music.note").foregroundStyle(.secondary) }
+            }
+            .frame(width: 48, height: 48).background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(s.title).font(.headline).lineLimit(1)
+                Text([s.artist, s.album].filter { !$0.isEmpty }.joined(separator: " — ")).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("Published \(s.date.formatted(.relative(presentation: .named)))").foregroundStyle(.tertiary)
+                    switch changed {
+                    case nil: EmptyView()
+                    case 0: Label("Unchanged", systemImage: "checkmark.circle").foregroundStyle(.green)
+                            .help("LRCLIB still has exactly what you published")
+                    case -1: Label("Not on LRCLIB", systemImage: "questionmark.circle").foregroundStyle(.orange)
+                            .help("LRCLIB has no synced lyrics for this title/artist/album/length any more")
+                    case let n?: Label("Changed: \(n) line\(n == 1 ? "" : "s")", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                            .help("Someone republished this song on LRCLIB since you did")
+                    }
+                }
+                .font(.caption).labelStyle(.titleAndIcon)
+            }
+            Spacer()
+            Button { Task { await openOnLRCLIB(s) } } label: { Image(systemName: "safari") }
+                .help("Open on lrclib.net")
+        }
+        .buttonStyle(HitStyle(size: 30))
+        .padding(.vertical, 2)
+        .task(id: s.id) {
+            art = Self.arts[s.id]
+            if art == nil {
+                let t = Track(title: s.title, artist: s.artist, album: s.album, duration: s.duration, source: "", app: s.app)
+                var u = s.artURL
+                if u == nil { u = await itunesArt(t) }
+                if let u, let img = await fetchImage(u) { Self.arts[s.id] = img; art = img }
+            }
+            if let ours = s.lrc {
+                let now = await lrclibNow(s)?.syncedLyrics
+                changed = now.map { linesChanged(ours: ours, theirs: $0) } ?? -1
+            }
+        }
+    }
+}
+
+struct SyncedSongsCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("My Synced Songs") { openWindow(id: "synced") }.keyboardShortcut("l", modifiers: [.command, .shift])
     }
 }
 
@@ -1572,6 +1810,23 @@ func selfTest() {
     var new = old; new.saved = Date(); new.phase = .review
     precondition(freshDrafts(["old": old, "new": new]).keys.sorted() == ["new"])
     precondition(try! JSONDecoder().decode(Draft.self, from: JSONEncoder().encode(new)) == new)   // survives a save
+    let s1 = SyncedSong(title: "Song", artist: "Band", album: "LP", duration: 200, app: "")
+    var s1b = s1; s1b.album = "Single"
+    let s2 = SyncedSong(title: "Other", artist: "Band", album: "LP", duration: 100, app: "")
+    precondition(addingSong(addingSong(addingSong([], s1), s2), s1b).map(\.album) == ["Single", "LP"])   // republish moves up, no dupe
+    let mine = "[00:01.00] A\n[00:02.00] B\n[00:03.00] C"
+    precondition(linesChanged(ours: mine, theirs: mine) == 0)
+    precondition(linesChanged(ours: mine, theirs: "[00:01.02] A\n[00:02.50] B\n[00:03.00] C!") == 2)   // 0.02s is noise
+    precondition(linesChanged(ours: mine, theirs: "[00:01.00] A\n[00:02.00] B") == 1)                   // a line removed
+    precondition(artCandidates("https://i.ytimg.com/vi/qF232RR-NvM/hqdefault.jpg?sqp=x&rs=y")
+                 == ["https://i.ytimg.com/vi/qF232RR-NvM/maxresdefault.jpg", "https://i.ytimg.com/vi/qF232RR-NvM/hqdefault.jpg?sqp=x&rs=y"])
+    precondition(artCandidates("https://i.scdn.co/image/abc") == ["https://i.scdn.co/image/abc"])
+    let hits = [(track: "Neurotoxin", artist: "Evil Neuro")]
+    precondition(shouldSwap(hits, title: "Evil", artist: "Neurotoxin"))                 // YouTube "Neurotoxin - Evil"
+    precondition(!shouldSwap(hits, title: "Neurotoxin", artist: "Evil Neuro"))          // already right
+    precondition(!shouldSwap([], title: "Evil", artist: "Neurotoxin"))                  // offline / no results: leave it
+    precondition(!shouldSwap(hits + [(track: "Evil", artist: "Neurotoxin")], title: "Evil", artist: "Neurotoxin"))   // both exist: trust the title
+    precondition(ytTrack(title: "A - B", channel: "", album: "", duration: 0, app: "", source: "").swappable)
     precondition(isNewer("v0.3.0", than: "0.2.0") && isNewer("0.10.0", than: "0.9.1") && isNewer("1.0", than: "0.9.9"))
     precondition(!isNewer("v0.2.0", than: "0.2.0") && !isNewer("0.2", than: "0.2.0") && !isNewer("0.1.9", than: "0.2.0"))
     print("all tests passed")
