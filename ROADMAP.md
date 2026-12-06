@@ -33,3 +33,4 @@ Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc
 - [x] Full-screen layout with album-colored theme
 - [x] In-app updates (0.2.1+)
 - [x] App icon (0.2.5)
+- [x] Settings window with an all-songs offset; per-song offset remembered; bigger buttons, scrolling titles, faded lyric edges (0.2.6)

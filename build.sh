@@ -14,12 +14,13 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>Lyrics</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleShortVersionString</key><string>0.2.5</string>
+  <key>CFBundleShortVersionString</key><string>0.2.6</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Lyrics reads what Music, Spotify or your browser is playing to show synced lyrics.</string>
 </dict></plist>
 EOF
 codesign -s - --force "$APP"
+touch "$APP"   # fresh bundle date, or Finder/Dock keep a stale cached icon (ditto and the zip preserve it)
 echo "Built $APP"
 
 # Install: quit the running copy (unsaved editor work is lost), replace /Applications/Lyrics.app, reopen.

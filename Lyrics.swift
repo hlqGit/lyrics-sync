@@ -194,6 +194,11 @@ func itunesArt(_ t: Track) async -> String? {
 
 // MARK: - Lyrics (LRCLIB)
 
+/// Index of the line showing at player `position`; a positive offset shows lyrics later. -1 = before the first line.
+func activeLine(_ lines: [Line], position: Double, offset: Double) -> Int {
+    lines.lastIndex { $0.time + offset <= position } ?? -1
+}
+
 struct LR: Decodable { let duration: Double?; let syncedLyrics: String?; let plainLyrics: String? }
 
 func lrclib(_ path: String, _ q: [String: String]) async -> Data? {
@@ -238,7 +243,9 @@ func fetchLyrics(_ t: Track) async -> LR? {
     var sourcePlain: String?   // LRCLIB's plain lyrics even when synced ones are shown; seeds the editor
     @Published var status = "Play something in Music, Spotify or YouTube…"
     @Published var current = -1
-    @Published var offset = 0.0
+    @Published private(set) var offset = 0.0   // this song's offset, + = lyrics later; saved per song
+    /// Settings → offset for every song (Bluetooth/AirPods delay). Editor stamps exclude it: it's this Mac, not the song.
+    var global: Double { UserDefaults.standard.double(forKey: "globalOffset") }
     @Published var art: NSImage?
     @Published var artTint: Color?   // sliders in the wide layout match the album
     @Published private(set) var playing = false
@@ -297,7 +304,8 @@ func fetchLyrics(_ t: Track) async -> LR? {
     }
 
     private func load(_ t: Track) {
-        lines = []; plain = nil; sourcePlain = nil; current = -1; offset = 0; art = nil; artTint = nil
+        lines = []; plain = nil; sourcePlain = nil; current = -1; art = nil; artTint = nil
+        offset = (UserDefaults.standard.dictionary(forKey: "songOffsets") as? [String: Double])?[t.key] ?? 0
         stash = nil   // song changed mid-preview: don't restore the old song's lyrics later
         status = "Searching lyrics…"
         Task {
@@ -320,9 +328,16 @@ func fetchLyrics(_ t: Track) async -> LR? {
     }
 
     private func tick() {
-        let p = position + offset
-        let i = lines.lastIndex { $0.time <= p } ?? -1
+        let i = activeLine(lines, position: position, offset: offset + global)
         if i != current { current = i }
+    }
+
+    func setOffset(_ v: Double) {
+        offset = (v * 100).rounded() / 100
+        guard stash == nil, let k = track?.key else { return }   // a draft preview's offset isn't the song's
+        var d = UserDefaults.standard.dictionary(forKey: "songOffsets") as? [String: Double] ?? [:]
+        d[k] = offset == 0 ? nil : offset
+        UserDefaults.standard.set(d, forKey: "songOffsets")
     }
 
     /// Show freshly made lyrics right away (and cache them) without waiting for LRCLIB.
@@ -342,7 +357,7 @@ func fetchLyrics(_ t: Track) async -> LR? {
     }
 
     /// Seek so that lyric time `time` lines up (accounts for the offset).
-    func seekLyric(_ time: Double) { send(.seek(max(0, time - offset))) }
+    func seekLyric(_ time: Double) { send(.seek(max(0, time + offset + global))) }
 
     func send(_ c: Cmd) {
         guard let app = track?.app else { return }
@@ -390,6 +405,7 @@ struct ContentView: View {
                 compact.frame(width: geo.size.width, height: geo.size.height).background(Blur().ignoresSafeArea())
             }
         }
+        .ignoresSafeArea(.container, edges: .top)   // use the title bar row: the buttons sit beside the traffic lights
         .frame(minWidth: 300, minHeight: 320)
         .onAppear {
             setupWindows()
@@ -426,7 +442,7 @@ struct ContentView: View {
             Button { onTop.toggle() } label: { Image(systemName: onTop ? "pin.fill" : "pin") }
                 .help(onTop ? "Stay on top: on" : "Stay on top: off")
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(HitStyle(size: 28))
     }
 
     @ViewBuilder var previewBanner: some View {
@@ -439,6 +455,15 @@ struct ContentView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 6)
             .background(Color.accentColor.opacity(0.15))
+        }
+    }
+
+    /// Lyrics fade out over `h` points at the top and bottom instead of being cut off mid-line.
+    func edgeFade(_ h: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: h)
+            Color.black
+            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: h)
         }
     }
 
@@ -462,6 +487,7 @@ struct ContentView: View {
                     .animation(.easeOut(duration: 0.2), value: m.current)
                 }
                 .scrollIndicators(.never)
+                .mask(edgeFade(size * 1.3))
                 .onChange(of: m.current) { _, i in
                     withAnimation(.easeInOut(duration: 0.35)) { proxy.scrollTo(max(i, 0), anchor: .center) }
                 }
@@ -473,6 +499,7 @@ struct ContentView: View {
                     Text(p).font(.system(size: size * 0.8, weight: .semibold)).textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
+            .mask(edgeFade(size * 1.3))
         } else {
             VStack {
                 Spacer()
@@ -487,17 +514,17 @@ struct ContentView: View {
 
     var compact: some View {
         VStack(spacing: 0) {
+            // Buttons sit in the title bar row, next to the traffic lights, so the title gets the full width.
+            HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32)
             HStack(spacing: 12) {
                 artView.frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(m.track?.title ?? "Lyrics").font(.headline).lineLimit(1)
-                    Text(m.track?.artist ?? "").font(.subheadline).lineLimit(1)
+                    Marquee(text: m.track?.title ?? "Lyrics").font(.headline)
+                    Marquee(text: m.track?.artist ?? "").font(.subheadline)
                     Text(m.track?.source ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer()
-                toolbarButtons
             }
-            .padding(.horizontal, 16).padding(.top, 30).padding(.bottom, 8)
+            .padding(.horizontal, 16).padding(.bottom, 8)
 
             UpdateBanner()
             previewBanner
@@ -520,8 +547,8 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .shadow(color: .black.opacity(0.4), radius: 30, y: 10)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(m.track?.title ?? "Lyrics").font(.title2.bold()).lineLimit(1)
-                    Text(subtitle).font(.title3).foregroundStyle(.secondary).lineLimit(1)
+                    Marquee(text: m.track?.title ?? "Lyrics").font(.title2.bold())
+                    Marquee(text: subtitle).font(.title3).foregroundStyle(.secondary)
                 }
                 if m.track != nil { Controls(m: m, spaceKey: editor == nil || previewing, big: true, tint: m.artTint ?? .white) }
             }
@@ -534,7 +561,7 @@ struct ContentView: View {
         .frame(width: s.width, height: s.height)
         .overlay(alignment: .top) {
             VStack(spacing: 0) {
-                HStack { Spacer(); toolbarButtons }.padding(.horizontal, 20).padding(.top, 12)
+                HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32)
                 UpdateBanner()
                 previewBanner
             }
@@ -570,12 +597,113 @@ struct ContentView: View {
     /// (measured: behavior 66176 → 66048, green = zoom), so this also runs after that and on every activation.
     func setupWindows() {
         for w in NSApp.windows where w.standardWindowButton(.zoomButton) != nil {
+            // Only the lyrics window (id "SwiftUI.WindowGroup<Lyrics.ContentView>-1-AppWindow-1", measured) goes
+            // clear/full-screen-able. Settings just floats too when pinned, so it doesn't open hidden behind it.
+            guard w.identifier?.rawValue.contains("AppWindow") == true else { w.level = onTop ? .floating : .normal; continue }
             w.level = onTop && !w.styleMask.contains(.fullScreen) ? .floating : .normal
             w.isOpaque = false
             w.backgroundColor = .clear
             w.collectionBehavior.subtract([.canJoinAllSpaces, .fullScreenAuxiliary, .fullScreenNone])   // all make green = zoom
             w.collectionBehavior.insert(.fullScreenPrimary)
         }
+    }
+}
+
+/// Borderless icon button with a real click target and a hover/press highlight (bare SF Symbols are tiny to hit).
+struct HitStyle: ButtonStyle {
+    var size: CGFloat = 28
+    func makeBody(configuration: Configuration) -> some View { HitLabel(c: configuration, size: size) }
+}
+
+struct HitLabel: View {
+    let c: ButtonStyleConfiguration
+    let size: CGFloat
+    @Environment(\.isEnabled) private var enabled
+    @State private var hover = false
+    var body: some View {
+        c.label
+            .frame(minWidth: size, minHeight: size)
+            .contentShape(Rectangle())
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(c.isPressed ? 0.16 : hover && enabled ? 0.08 : 0)))
+            .opacity(enabled ? 1 : 0.4)
+            .onHover { hover = $0 }
+    }
+}
+
+/// One line of text; if it doesn't fit, it scrolls by every few seconds like Apple Music instead of ending in "…".
+struct Marquee: View {
+    let text: String
+    @State private var textW: CGFloat = 0
+    @State private var start = Date()
+    let gap: CGFloat = 40, speed: CGFloat = 30, pause = 3.0
+
+    var body: some View {
+        Text(text).lineLimit(1).hidden()   // sets the height, and a width up to the available space
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                GeometryReader { g in
+                    if textW <= g.size.width + 0.5 {
+                        Text(text).lineLimit(1)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in
+                            let x = marqueeOffset(elapsed: ctx.date.timeIntervalSince(start), travel: textW + gap, speed: speed, pause: pause)
+                            HStack(spacing: gap) { Text(text).fixedSize(); Text(text).fixedSize() }
+                                .offset(x: x)
+                                .frame(width: g.size.width, alignment: .leading)
+                                .clipped()
+                                .mask(HStack(spacing: 0) {
+                                    // Left fade grows as the text leaves and shrinks as the copy arrives, so nothing is faded at rest.
+                                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                                        .frame(width: max(0, min(12, -x, textW + gap + x)))
+                                    Color.black
+                                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 12)
+                                })
+                        }
+                    }
+                }
+            }
+            .background(Text(text).fixedSize().hidden().onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textW = $0 })
+            .onChange(of: text) { _, _ in start = Date() }
+    }
+}
+
+/// Marquee position: rest at 0 for `pause`, then slide left one copy's width (text + gap) and loop.
+/// Constant `speed`, with a short `ramp` (seconds) of speeding up and slowing down at each end, like Apple Music.
+func marqueeOffset(elapsed: Double, travel: CGFloat, speed: CGFloat, pause: Double, ramp: Double = 0.4) -> CGFloat {
+    let d = Double(travel), v = Double(speed)
+    let r = min(ramp, d / v)        // short slides: ramps meet in the middle
+    let total = d / v + r           // each ramp covers v*r/2, i.e. loses r/2 vs constant speed
+    let t = elapsed.truncatingRemainder(dividingBy: pause + total)
+    guard t >= pause else { return 0 }
+    let u = t - pause, w = total - u
+    let x = u < r ? v * u * u / (2 * r)
+          : w < r ? d - v * w * w / (2 * r)
+          : v * r / 2 + v * (u - r)
+    return -CGFloat(x)
+}
+
+struct SettingsView: View {
+    @AppStorage("globalOffset") private var global = 0.0
+    func set(_ v: Double) { global = (min(max(v, -2), 2) * 100).rounded() / 100 }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Lyrics offset, all songs") {
+                    HStack(spacing: 4) {
+                        Button { set(global - 0.05) } label: { Image(systemName: "minus") }
+                        Text(String(format: "%+.2fs", global)).monospacedDigit().frame(width: 56)
+                        Button { set(global + 0.05) } label: { Image(systemName: "plus") }
+                        Button("Reset") { set(0) }.disabled(global == 0)
+                    }
+                }
+                Slider(value: Binding(get: { global }, set: { set($0) }), in: -2...2)
+                Text("+ shows lyrics later. Use it when lyrics run early on every song, like the delay from Bluetooth or AirPods (try +0.20). For one song, use − / + under the player; that's added on top.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 420)
     }
 }
 
@@ -586,6 +714,7 @@ struct Controls: View {
     var tint: Color?                   // slider color; nil = system accent
     @State private var drag: Double?   // scrub position while dragging; seek only on release
     @State private var vol: Double?    // volume while dragging; set only on release
+    @AppStorage("globalOffset") private var global = 0.0
 
     func scrubber(_ pos: Double, _ dur: Double) -> some View {
         Slider(value: Binding(get: { pos }, set: { drag = $0 }), in: 0...(dur.isFinite ? dur : 1)) { editing in
@@ -595,14 +724,36 @@ struct Controls: View {
         .tint(tint)
     }
 
+    /// This song's offset (remembered per song). The all-songs offset lives in Settings.
     var offsetControl: some View {
-        HStack(spacing: 2) {
-            Button("−") { m.offset -= 0.25 }.help("Lyrics earlier")
-            Text(String(format: "%+.2f", m.offset)).frame(width: 40)
-            Button("+") { m.offset += 0.25 }.help("Lyrics later")
+        HStack(spacing: 0) {
+            Button { m.setOffset(m.offset - 0.25) } label: { Image(systemName: "minus") }.help("This song's lyrics earlier")
+            Text(String(format: "%+.2f", m.offset)).frame(width: 44)
+                .help(global == 0 ? "Offset for this song. Right-click to reset."
+                      : "This song \(String(format: "%+.2f", m.offset)) + all songs \(String(format: "%+.2f", global)) (Settings)")
+                .contextMenu { Button("Reset") { m.setOffset(0) }.disabled(m.offset == 0) }
+            Button { m.setOffset(m.offset + 0.25) } label: { Image(systemName: "plus") }.help("This song's lyrics later")
         }
         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-        .buttonStyle(.borderless)
+        .buttonStyle(HitStyle(size: 26))
+        .frame(width: 96)
+    }
+
+    var transport: some View {
+        HStack(spacing: big ? 0 : 12) {
+            Button { m.send(.previous) } label: { Image(systemName: "backward.fill") }
+            if big { Spacer() }
+            Button { m.send(.playPause) } label: {
+                // Fixed frame: the play and pause symbols differ in size, which nudged the layout on every toggle.
+                Image(systemName: m.playing ? "pause.fill" : "play.fill").font(big ? .system(size: 40) : .title)
+                    .frame(width: big ? 48 : 32, height: big ? 48 : 32)
+            }
+            .keyboardShortcut(spaceKey ? KeyboardShortcut(.space, modifiers: []) : nil)
+            if big { Spacer() }
+            Button { m.send(.next) } label: { Image(systemName: "forward.fill") }
+        }
+        .font(big ? .title : .title3)
+        .buttonStyle(HitStyle(size: big ? 48 : 40))
     }
 
     @ViewBuilder var shuffleButton: some View {
@@ -610,7 +761,7 @@ struct Controls: View {
             Button { m.send(.shuffle(!s)) } label: { Image(systemName: "shuffle") }
                 .foregroundStyle(s ? Color.primary : Color.secondary).opacity(s ? 1 : 0.6)
                 .help(s ? "Shuffle: on" : "Shuffle: off")
-        } else { Color.clear.frame(width: 24, height: 1) }
+        } else { Color.clear.frame(width: 48, height: 1) }
     }
 
     @ViewBuilder var repeatButton: some View {
@@ -618,7 +769,7 @@ struct Controls: View {
             Button { m.send(.repeatMode(m.nextRepeat)) } label: { Image(systemName: r == "one" ? "repeat.1" : "repeat") }
                 .foregroundStyle(r != "off" ? Color.primary : Color.secondary).opacity(r != "off" ? 1 : 0.6)
                 .help("Repeat: \(r)")
-        } else { Color.clear.frame(width: 24, height: 1) }
+        } else { Color.clear.frame(width: 48, height: 1) }
     }
 
     var body: some View {
@@ -643,26 +794,26 @@ struct Controls: View {
                 }
             }
 
-            HStack(spacing: big ? 0 : 24) {
-                if big { shuffleButton; Spacer() }
-                else if !m.lines.isEmpty { offsetControl.frame(width: 80, alignment: .leading) }
-                else { Spacer().frame(width: 80) }
-
-                Button { m.send(.previous) } label: { Image(systemName: "backward.fill") }
-                if big { Spacer() }
-                Button { m.send(.playPause) } label: {
-                    // Fixed frame: the play and pause symbols differ in size, which nudged the layout on every toggle.
-                    Image(systemName: m.playing ? "pause.fill" : "play.fill").font(big ? .system(size: 40) : .title)
-                        .frame(width: big ? 48 : 32, height: big ? 48 : 32)
+            if big {
+                HStack(spacing: 0) {
+                    shuffleButton.buttonStyle(HitStyle(size: 48)).font(.title)
+                    Spacer(); transport; Spacer()
+                    repeatButton.buttonStyle(HitStyle(size: 48)).font(.title)
                 }
-                .keyboardShortcut(spaceKey ? KeyboardShortcut(.space, modifiers: []) : nil)
-                if big { Spacer() }
-                Button { m.send(.next) } label: { Image(systemName: "forward.fill") }
-
-                if big { Spacer(); repeatButton } else { Spacer().frame(width: 80) }
+            } else {
+                // Offset beside the centered buttons when there's room, otherwise on its own row underneath.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        if m.lines.isEmpty { Color.clear.frame(width: 96, height: 1) } else { offsetControl }
+                        Spacer(minLength: 8); transport; Spacer(minLength: 8)
+                        Color.clear.frame(width: 96, height: 1)
+                    }
+                    VStack(spacing: 2) {
+                        transport
+                        if !m.lines.isEmpty { offsetControl }
+                    }
+                }
             }
-            .font(big ? .title : .title3)
-            .buttonStyle(.borderless)
 
             if big {
                 if let v = m.extras.volume {
@@ -693,6 +844,7 @@ struct LyricsApp: App {
                     Button("Check for Updates…") { Task { await Updater.shared.check(manual: true) } }
                 }
             }
+        Settings { SettingsView() }
     }
 }
 
@@ -759,6 +911,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
     @Published var lines: [String] = []
     @Published var stamps: [Double] = []   // stamps[i] = start time of lines[i]; count = lines synced so far
     @Published var fixing: Int?            // re-stamping one line from review
+    @Published var selected: Int?          // last nudged line in review; ←/→ nudge it (else the playing line)
     @Published var title: String
     @Published var artist: String
     @Published var album: String
@@ -783,6 +936,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
     }
 
     var idx: Int { fixing ?? stamps.count }
+    var playingLine: Int { stamps.lastIndex { $0 <= m.position - m.global } ?? -1 }
     var songChanged: Bool { m.track?.key != track.key }
     var done: Bool { fixing == nil && stamps.count == lines.count }
     // ♪ lines become empty timestamped lines: the standard LRC "vocals stop here" marker.
@@ -796,7 +950,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
     }
 
     func start() {
-        lines = syncableLines(text); stamps = []; fixing = nil; published = false; status = ""
+        lines = syncableLines(text); stamps = []; fixing = nil; selected = nil; published = false; status = ""
         phase = .sync
         m.send(.seek(0))
         if !m.playing { m.send(.playPause) }
@@ -804,7 +958,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
 
     func tap() {
         guard !songChanged, idx < lines.count else { return }
-        let t = m.position
+        let t = m.position - m.global   // you tap when you hear it, which is `global` after the player's position
         if let f = fixing { stamps[f] = t; fixing = nil; phase = done ? .review : .sync; return }
         stamps.append(t)
     }
@@ -813,7 +967,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
     func instrumental() {
         guard !songChanged, fixing == nil else { return }
         lines.insert(note, at: stamps.count)
-        stamps.append(m.position)
+        stamps.append(m.position - m.global)
     }
 
     /// Unstamp the last line and rewind to just before the line before it, so you can tap again.
@@ -827,6 +981,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
 
     /// Move one line's start and play from the new time, to hear if it lands on the first syllable.
     func nudge(_ i: Int, _ d: Double) {
+        selected = i
         stamps[i] = max(0, stamps[i] + d)
         m.send(.seek(stamps[i]))
         if !m.playing { m.send(.playPause) }
@@ -860,7 +1015,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
 
     func deleteLine(_ i: Int) {
         if let j = textLine(i) { editText { $0.remove(at: j) } }
-        lines.remove(at: i)
+        lines.remove(at: i); selected = nil
         if i < stamps.count { stamps.remove(at: i) }
     }
 
@@ -870,7 +1025,7 @@ func lrclibPost(_ path: String, body: [String: Any]?, token: String?) async thro
         guard !s.isEmpty else { return }
         if let j = textLine(i) { editText { $0.insert(s, at: j + 1) } }
         let p = i + 1
-        lines.insert(s, at: p)
+        lines.insert(s, at: p); selected = nil
         if p < stamps.count || phase == .review { stamps.insert(stamps[i], at: p); fix(p) }
     }
     func shift(_ d: Double) { stamps = stamps.map { max(0, $0 + d) } }
@@ -929,6 +1084,7 @@ struct EditorView: View {
     @State private var editIndex: Int?      // line being edited (or inserted after)
     @State private var inserting = false
     @State private var draft = ""
+    @FocusState private var field: String?  // a song-info field is being typed in: arrow keys move the cursor there
 
     func lineMenu(_ i: Int) -> some View {
         Group {
@@ -970,6 +1126,11 @@ struct EditorView: View {
         }
     }
 
+    func arrowNudge(_ d: Double) {
+        let i = e.selected ?? e.playingLine
+        if e.stamps.indices.contains(i) { e.nudge(i, d) }
+    }
+
     func hint(_ s: String) -> some View { Text(s).font(.caption).foregroundStyle(.secondary) }
 
     var textPhase: some View {
@@ -995,22 +1156,23 @@ struct EditorView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             HStack(spacing: 0) {
                 if nudge {
-                    Button("«") { e.nudge(i, -0.5) }.help("0.5s earlier")
-                    Button("‹") { e.nudge(i, -0.1) }.help("0.1s earlier")
+                    Button { e.nudge(i, -0.5) } label: { Image(systemName: "chevron.left.2") }.help("0.5s earlier (⇧←)")
+                    Button { e.nudge(i, -0.1) } label: { Image(systemName: "chevron.left") }.help("0.1s earlier (←)")
                 }
                 Text(stamp.map(lrcTime) ?? "[--:--.--]").padding(.horizontal, 2)
                 if nudge {
-                    Button("›") { e.nudge(i, 0.1) }.help("0.1s later")
-                    Button("»") { e.nudge(i, 0.5) }.help("0.5s later")
+                    Button { e.nudge(i, 0.1) } label: { Image(systemName: "chevron.right") }.help("0.1s later (→)")
+                    Button { e.nudge(i, 0.5) } label: { Image(systemName: "chevron.right.2") }.help("0.5s later (⇧→)")
                 }
             }
             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            .buttonStyle(.borderless)
+            .buttonStyle(HitStyle(size: 26))
             Text(e.lines[i])
                 .font(.system(size: 16, weight: highlight ? .bold : .regular))
                 .foregroundStyle(highlight ? Color.primary : Color.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(nudge && i == e.selected ? 0.15 : 0)).padding(-2))
         .id(i)
     }
 
@@ -1062,9 +1224,9 @@ struct EditorView: View {
 
     var reviewPhase: some View {
         VStack(alignment: .leading, spacing: 8) {
-            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text.")
+            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text. ←/→ nudge the last nudged (or playing) line, ⇧ for 0.5s.")
             TimelineView(.periodic(from: .now, by: 0.1)) { _ in
-                let cur = e.stamps.lastIndex { $0 <= m.position } ?? -1
+                let cur = e.playingLine
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         ForEach(e.lines.indices, id: \.self) { i in
@@ -1088,12 +1250,20 @@ struct EditorView: View {
                     NSPasteboard.general.setString(e.lrc, forType: .string)
                 }
             }
-            .controlSize(.small)
+            .background {   // arrow-key nudges; off while typing in a field below
+                Group {
+                    Button("") { arrowNudge(-0.1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { arrowNudge(0.1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("") { arrowNudge(-0.5) }.keyboardShortcut(.leftArrow, modifiers: .shift)
+                    Button("") { arrowNudge(0.5) }.keyboardShortcut(.rightArrow, modifiers: .shift)
+                }
+                .disabled(field != nil).opacity(0).frame(width: 0, height: 0)
+            }
 
             Divider()
-            TextField("Title", text: $e.title)
-            TextField("Artist", text: $e.artist)
-            TextField("Album (required, use the single's name for singles)", text: $e.album)
+            TextField("Title", text: $e.title).focused($field, equals: "title")
+            TextField("Artist", text: $e.artist).focused($field, equals: "artist")
+            TextField("Album (required, use the single's name for singles)", text: $e.album).focused($field, equals: "album")
             hint("Duration \(fmt(e.track.duration)) from \(e.track.source)"
                  + (e.track.app.hasPrefix("com.apple.Music") || e.track.app == "com.spotify.client" ? ""
                     : ". ⚠️ YouTube length may not match the official release; sync from Music or Spotify if you can."))
@@ -1296,6 +1466,17 @@ func selfTest() {
     let red = artTintHSB(solid(.red))!
     precondition((red.h < 0.03 || red.h > 0.97) && red.s > 0.4 && red.b > 0.9, "\(red)")
     precondition(artTintHSB(solid(.gray))!.s < 0.05)
+    let two = parseLRC("[00:10.00]A\n[00:20.00]B")
+    precondition(activeLine(two, position: 10.1, offset: 0) == 0 && activeLine(two, position: 10.1, offset: 0.25) == -1)   // + = later
+    precondition(activeLine(two, position: 19.9, offset: -0.25) == 1 && activeLine(two, position: 5, offset: 0) == -1)
+    // travel 100 at 50/s with 0.4s ramps: 2.4s slide, 5.4s cycle
+    precondition(marqueeOffset(elapsed: 1, travel: 100, speed: 50, pause: 3) == 0)          // resting
+    precondition(abs(marqueeOffset(elapsed: 4.2, travel: 100, speed: 50, pause: 3) + 50) < 0.001)   // halfway
+    precondition(marqueeOffset(elapsed: 5.5, travel: 100, speed: 50, pause: 3) == 0)        // looped, resting again
+    precondition(abs(marqueeOffset(elapsed: 3.2, travel: 100, speed: 50, pause: 3) + 2.5) < 0.001)  // easing in
+    precondition(abs(marqueeOffset(elapsed: 5.3, travel: 100, speed: 50, pause: 3) + 99.375) < 0.001) // easing out
+    let a = marqueeOffset(elapsed: 4.0, travel: 100, speed: 50, pause: 3), b = marqueeOffset(elapsed: 4.1, travel: 100, speed: 50, pause: 3)
+    precondition(abs((a - b) - 5) < 0.001)                                                   // cruising: exactly 50/s, no peak
     precondition(isNewer("v0.3.0", than: "0.2.0") && isNewer("0.10.0", than: "0.9.1") && isNewer("1.0", than: "0.9.9"))
     precondition(!isNewer("v0.2.0", than: "0.2.0") && !isNewer("0.2", than: "0.2.0") && !isNewer("0.1.9", than: "0.2.0"))
     print("all tests passed")
