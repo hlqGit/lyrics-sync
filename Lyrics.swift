@@ -3,6 +3,7 @@ import AppKit
 import CryptoKit
 import CoreImage
 import Combine
+import UniformTypeIdentifiers
 
 // MARK: - Data
 
@@ -29,6 +30,13 @@ func shouldSwap(_ results: [(track: String, artist: String)], title: String, art
     let asIs = results.contains { sameName($0.track, title) && sameName($0.artist, artist) }
     let flipped = results.contains { sameName($0.track, artist) && sameName($0.artist, title) }
     return flipped && !asIs
+}
+
+/// "[al: Album]" → "Album".
+func lrcTag(_ tag: String, in s: String) -> String? {
+    guard let r = s.range(of: #"(?m)^\[\#(tag):\s*([^\]]*?)\s*\]"#, options: .regularExpression) else { return nil }
+    let v = s[r].drop { $0 != ":" }.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+    return v.isEmpty ? nil : v
 }
 
 struct Line: Identifiable { let id: Int; let time: Double; let text: String }
@@ -1125,6 +1133,21 @@ enum Drafts {
         Drafts.set(track.key, d == fresh ? nil : snapshot)
     }
 
+    /// An .lrc opens in review with its timings; a file without timestamps goes into the lyrics box.
+    func open(_ url: URL) {
+        guard let s = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else {
+            status = "Couldn't read \(url.lastPathComponent)"; return
+        }
+        fixing = nil; selected = nil; published = false; status = ""
+        let l = parseLRC(s)
+        guard !l.isEmpty else { text = s; lines = []; stamps = []; phase = .text; return }
+        lines = l.map { $0.text.isEmpty ? note : $0.text }
+        stamps = l.map { max(0, $0.time) }
+        text = lines.filter { $0 != note }.joined(separator: "\n")
+        if album.isEmpty, let a = lrcTag("al", in: s) { album = a }
+        phase = .review
+    }
+
     func discardDraft() { Drafts.set(track.key, nil); restored = nil; status = ""; seed() }
 
     var idx: Int { fixing ?? stamps.count }
@@ -1220,6 +1243,18 @@ enum Drafts {
         lines.insert(s, at: p); selected = nil
         if p < stamps.count || phase == .review { stamps.insert(stamps[i], at: p); fix(p) }
     }
+    /// After syncing: a ♪ break right where playback is now, slotted in by time. Selected so ←/→ nudge it.
+    func breakHere() {
+        let t = m.position - m.global
+        let p = stamps.firstIndex { $0 > t } ?? stamps.count
+        lines.insert(note, at: p); stamps.insert(t, at: p); selected = p
+    }
+    /// A ♪ break after line i; you tap when the singing stops.
+    func insertBreak(after i: Int) {
+        let p = i + 1
+        lines.insert(note, at: p); selected = nil
+        if p < stamps.count || phase == .review { stamps.insert(stamps[i], at: p); fix(p) }
+    }
     func shift(_ d: Double) { stamps = stamps.map { max(0, $0 + d) } }
 
     func publish() {
@@ -1278,6 +1313,7 @@ struct EditorView: View {
     @State private var showTips = false
     @State private var editIndex: Int?      // line being edited (or inserted after)
     @State private var inserting = false
+    @State private var importing = false
     @State private var draft = ""
     @FocusState private var field: String?  // a song-info field is being typed in: arrow keys move the cursor there
 
@@ -1285,6 +1321,7 @@ struct EditorView: View {
         Group {
             Button("Edit text…") { draft = e.lines[i]; inserting = false; editIndex = i }
             Button("Insert line below…") { draft = ""; inserting = true; editIndex = i }
+            Button("Insert ♪ break below") { e.insertBreak(after: i) }
             Divider()
             Button("Delete line", role: .destructive) { e.deleteLine(i) }
         }
@@ -1315,6 +1352,13 @@ struct EditorView: View {
             }
         }
         .padding(.horizontal, 16)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let u = urls.first, !e.songChanged else { return false }
+            e.open(u); return true
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "lrc") ?? .plainText, .plainText]) {
+            if case .success(let u) = $0 { e.open(u) }
+        }
         .alert(inserting ? "Insert line below" : "Edit line",
                isPresented: Binding(get: { editIndex != nil }, set: { if !$0 { editIndex = nil } })) {
             TextField("Lyric", text: $draft)
@@ -1336,7 +1380,7 @@ struct EditorView: View {
 
     var textPhase: some View {
         VStack(alignment: .leading, spacing: 8) {
-            hint("Step 1: paste the lyrics, one line each. Headers like [Chorus] are skipped. You can also add ♪ breaks live while syncing.")
+            hint("Step 1: paste the lyrics, one line each. Headers like [Chorus] are skipped. You can also add ♪ breaks live while syncing, or drop in an .lrc file.")
             TextEditor(text: $e.text)
                 .font(.system(size: 14))
                 .scrollContentBackground(.hidden)
@@ -1344,6 +1388,7 @@ struct EditorView: View {
             HStack {
                 Button("Cancel", action: close)
                 Button("Insert ♪") { insertNote(into: &e.text) }.help("Instrumental break at the cursor")
+                Button("Open .lrc…") { importing = true }.help("Load a synced .lrc file (or drag one in)").disabled(e.songChanged)
                 Spacer()
                 Text("\(syncableLines(e.text).count) lines").font(.caption).foregroundStyle(.secondary)
                 Button("Start syncing ▶") { e.start() }
@@ -1425,7 +1470,7 @@ struct EditorView: View {
 
     var reviewPhase: some View {
         VStack(alignment: .leading, spacing: 8) {
-            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text. ←/→ nudge the last nudged (or playing) line, ⇧ for 0.5s.")
+            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text or add a ♪ break. ←/→ nudge the last nudged (or playing) line, ⇧ for 0.5s.")
             TimelineView(.periodic(from: .now, by: 0.1)) { _ in
                 let cur = e.playingLine
                 ScrollView {
@@ -1444,6 +1489,7 @@ struct EditorView: View {
                 Button("−0.1s") { e.shift(-0.1) }
                 Button("+0.1s") { e.shift(0.1) }
                 Spacer()
+                Button("♪ Here") { e.breakHere() }.help("Add an instrumental break where the song is playing now")
                 Button("Preview") { preview() }.help("See your draft in the full lyrics view")
                 Button("Copy LRC") {
                     NSPasteboard.general.clearContents()
@@ -1679,13 +1725,14 @@ func runTool(_ exe: String, _ args: [String]) throws {
     static let shared = Updater()
     @Published var available: String?   // newer version, e.g. "0.3.0"
     @Published var status = ""
+    @Published var notes = ""           // the release's patch notes (markdown)
     private var zipURL: URL?
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
 
     func check(manual: Bool = false) async {
         struct Rel: Decodable {
             struct Asset: Decodable { let name: String; let browser_download_url: URL }
-            let tag_name: String; let assets: [Asset]
+            let tag_name: String; let assets: [Asset]; let body: String?
         }
         var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
         req.setValue("LyricsSync", forHTTPHeaderField: "User-Agent")
@@ -1697,6 +1744,7 @@ func runTool(_ exe: String, _ args: [String]) throws {
         if isNewer(r.tag_name, than: current), let a = r.assets.first(where: { $0.name.hasSuffix(".zip") }) {
             available = r.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
             zipURL = a.browser_download_url
+            notes = r.body ?? ""
             status = ""
         } else if manual {
             status = "You're up to date (\(current))"
@@ -1741,6 +1789,7 @@ func runTool(_ exe: String, _ args: [String]) throws {
 
 struct UpdateBanner: View {
     @ObservedObject var u = Updater.shared
+    @State private var showNotes = false
 
     var body: some View {
         if u.available != nil || !u.status.isEmpty {
@@ -1750,6 +1799,10 @@ struct UpdateBanner: View {
                 Spacer()
                 if u.available != nil {
                     if !u.status.isEmpty { Text(u.status).font(.caption).lineLimit(1) }
+                    if !u.notes.isEmpty {
+                        Button("What's New") { showNotes.toggle() }.controlSize(.small)
+                            .popover(isPresented: $showNotes, arrowEdge: .bottom) { PatchNotes(version: u.available ?? "", notes: u.notes) }
+                    }
                     Button("Update & Restart") { Task { await u.install() } }
                         .buttonStyle(.borderedProminent).controlSize(.small)
                         .disabled(u.status == "Downloading…")
@@ -1763,12 +1816,31 @@ struct UpdateBanner: View {
     }
 }
 
+struct PatchNotes: View {
+    let version: String, notes: String
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("What's new in \(version)").font(.headline)
+                ForEach(Array(notes.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.enumerated()), id: \.offset) { _, l in
+                    Text((try? AttributedString(markdown: l.replacingOccurrences(of: #"^\s*[-*]\s+"#, with: "• ", options: .regularExpression))) ?? AttributedString(l))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14).frame(width: 340, alignment: .leading)
+        }
+        .frame(maxHeight: 360)
+    }
+}
+
 // MARK: - Entry + self-check
 
 func selfTest() {
     let l = parseLRC("[ar:X]\n[00:01.50]Hello\n[00:10.00][01:02.25]Chorus\n[00:05.00]\n")
     precondition(l.map(\.time) == [1.5, 5, 10, 62.25], "times \(l.map(\.time))")
     precondition(l.map(\.text) == ["Hello", "", "Chorus", "Chorus"])
+    precondition(lrcTag("al", in: "[ar:X]\n[al: Some EP ]\n[00:01.00]a") == "Some EP")
+    precondition(lrcTag("al", in: "[00:01.00]a") == nil)
     precondition(clean("Song (Official Music Video)") == "Song")
     precondition(clean("Song (feat. Someone)") == "Song")
     precondition(clean("Song - Remastered 2011") == "Song")

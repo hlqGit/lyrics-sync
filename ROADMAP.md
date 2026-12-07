@@ -8,7 +8,6 @@ Small personal app; prioritize what makes syncing easier and fixes rough edges.
 
 ## Lyrics coverage
 - [ ] **Fallback sources** when LRCLIB misses: NetEase, Musixmatch (like the `syncedlyrics` tool)
-- [ ] **Open / drag in `.lrc` files**: load into the editor
 
 ## Bigger features
 - [ ] **Word-by-word karaoke**: per-word highlighting; LRCLIB supports word sync; editor taps per word
@@ -16,7 +15,6 @@ Small personal app; prioritize what makes syncing easier and fixes rough edges.
 - [ ] **Floating karaoke strip**: one-line transparent overlay above games/full-screen apps
 
 ## Maintenance
-- [ ] **Intel support** (universal build)
 - [ ] **Firefox / Arc** support (only if someone asks)
 
 Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc signed: first launch needs right-click → Open, and each update re-asks for Music/browser permission.
@@ -31,3 +29,4 @@ Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc
 - [x] Settings window with an all-songs offset; per-song offset remembered; bigger buttons, scrolling titles, faded lyric edges (0.2.6)
 - [x] Text size control and autosaved editor drafts (0.3.0)
 - [x] My Synced Songs window, offline lyrics cache, optional-feature toggles, sharper art, YouTube title/artist fix (0.3.1)
+- [x] ♪ breaks after syncing, open/drag in `.lrc` files, Intel support (universal build), What's New in the update banner (0.3.2)
