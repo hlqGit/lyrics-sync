@@ -39,11 +39,30 @@ func lrcTag(_ tag: String, in s: String) -> String? {
     return v.isEmpty ? nil : v
 }
 
-struct Line: Identifiable { let id: Int; let time: Double; let text: String }
+struct Word { let time: Double; let text: String }
+struct Line: Identifiable { let id: Int; let time: Double; let text: String; var words: [Word] = [] }
+
+/// Word-synced ("enhanced") LRC: "<00:12.00>Hello <00:12.40>world". Text before the first tag starts with the line.
+/// No tags → no words, and the line highlights as a whole.
+func parseWords(_ s: String, lineTime: Double) -> (text: String, words: [Word]) {
+    let re = try! NSRegularExpression(pattern: #"<(\d+):(\d+(?:\.\d+)?)>"#)
+    let ns = s as NSString
+    let ms = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
+    guard !ms.isEmpty else { return (s, []) }
+    var segs = [(lineTime, ns.substring(to: ms[0].range.location))]
+    for (i, m) in ms.enumerated() {
+        let end = i + 1 < ms.count ? ms[i + 1].range.location : ns.length
+        let t = Double(ns.substring(with: m.range(at: 1)))! * 60 + Double(ns.substring(with: m.range(at: 2)))!
+        segs.append((t, ns.substring(with: NSRange(location: m.range.upperBound, length: end - m.range.upperBound))))
+    }
+    let words = segs.filter { !$0.1.trimmingCharacters(in: .whitespaces).isEmpty }.map { Word(time: $0.0, text: $0.1) }
+    let text = words.map(\.text).joined().replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    return (text.trimmingCharacters(in: .whitespaces), words)
+}
 
 func parseLRC(_ s: String) -> [Line] {
     let re = try! NSRegularExpression(pattern: #"\[(\d+):(\d+(?:[.:]\d+)?)\]"#)
-    var out: [(Double, String)] = []
+    var out: [(Double, String, [Word])] = []
     for raw in s.components(separatedBy: .newlines) {
         let ns = raw as NSString
         let ms = re.matches(in: raw, range: NSRange(location: 0, length: ns.length))
@@ -52,10 +71,11 @@ func parseLRC(_ s: String) -> [Line] {
         for m in ms {
             let min = Double(ns.substring(with: m.range(at: 1)))!
             let sec = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ":", with: "."))!
-            out.append((min * 60 + sec, text))
+            let (plain, words) = parseWords(text, lineTime: min * 60 + sec)
+            out.append((min * 60 + sec, plain, words))
         }
     }
-    return out.sorted { $0.0 < $1.0 }.enumerated().map { Line(id: $0.offset, time: $0.element.0, text: $0.element.1) }
+    return out.sorted { $0.0 < $1.0 }.enumerated().map { Line(id: $0.offset, time: $0.element.0, text: $0.element.1, words: $0.element.2) }
 }
 
 /// Strip "(Official Video)", "[Lyrics]", "feat. X", "- Remastered 2011" noise for searching.
@@ -222,13 +242,20 @@ func fetchImage(_ u: String) async -> NSImage? {
 }
 
 /// Album art URL via the public iTunes Search API (no key) when the player doesn't give one.
+/// Its search is picky ("Gorillaz 19-2000" finds nothing, "19-2000" alone does), so try a few phrasings and take
+/// the first result by the right artist.
 func itunesArt(_ t: Track) async -> String? {
-    var c = URLComponents(string: "https://itunes.apple.com/search")!
-    c.queryItems = [.init(name: "term", value: "\(t.artist) \(clean(t.title))"), .init(name: "entity", value: "song"), .init(name: "limit", value: "1")]
-    struct R: Decodable { struct I: Decodable { let artworkUrl100: String? }; let results: [I] }
-    guard let (d, _) = try? await URLSession.shared.data(from: c.url!),
-          let u = (try? JSONDecoder().decode(R.self, from: d))?.results.first?.artworkUrl100 else { return nil }
-    return u.replacingOccurrences(of: "100x100bb", with: "1200x1200bb")   // full screen shows art ~840px wide
+    struct R: Decodable { struct I: Decodable { let artistName: String?; let artworkUrl100: String? }; let results: [I] }
+    let title = clean(t.title), noPunct = title.replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+    for term in Array(NSOrderedSet(array: ["\(t.artist) \(title)", "\(t.artist) \(t.album) \(title)", "\(t.artist) \(noPunct)", title])) as! [String] {
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = [.init(name: "term", value: term), .init(name: "entity", value: "song"), .init(name: "limit", value: "10")]
+        guard let (d, _) = try? await URLSession.shared.data(from: c.url!),
+              let rs = (try? JSONDecoder().decode(R.self, from: d))?.results,
+              let u = rs.first(where: { sameName($0.artistName ?? "", t.artist) })?.artworkUrl100 else { continue }
+        return u.replacingOccurrences(of: "100x100bb", with: "1200x1200bb")   // full screen shows art ~840px wide
+    }
+    return nil
 }
 
 // MARK: - Lyrics (LRCLIB)
@@ -238,7 +265,56 @@ func activeLine(_ lines: [Line], position: Double, offset: Double) -> Int {
     lines.lastIndex { $0.time + offset <= position } ?? -1
 }
 
-struct LR: Codable { var id: Int? = nil; var trackName: String? = nil; var artistName: String? = nil; let duration: Double?; let syncedLyrics: String?; let plainLyrics: String? }
+struct LR: Codable {
+    var id: Int? = nil; var trackName: String? = nil; var artistName: String? = nil
+    let duration: Double?; let syncedLyrics: String?; let plainLyrics: String?
+    var hasWordSync: Bool? = nil
+    var lyricsfile: String? = nil   // LRCLIB's word-synced lyrics (YAML), when hasWordSync
+    /// Word-synced lines when there are any, else the plain synced lyrics.
+    var lines: [Line] {
+        if let f = lyricsfile, case let l = parseLyricsfile(f), l.contains(where: { !$0.words.isEmpty }) { return l }
+        return syncedLyrics.map(parseLRC) ?? []
+    }
+}
+
+/// LRCLIB's "lyricsfile": YAML with `lines:`, each `- text:` / `start_ms:` and an optional `words:` list of
+/// `- text:` / `start_ms:`. Only that shape is read; anything else in the file is skipped.
+func parseLyricsfile(_ s: String) -> [Line] {
+    func unquote(_ v: Substring) -> String {
+        let v = v.trimmingCharacters(in: .whitespaces)
+        if v.count >= 2, v.first == "'", v.last == "'" { return String(v.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'") }
+        if v.count >= 2, v.first == "\"", v.last == "\"",
+           let d = try? JSONSerialization.jsonObject(with: Data(v.utf8), options: .fragmentsAllowed) as? String { return d }
+        return v
+    }
+    var out: [(time: Double, text: String, words: [Word])] = []
+    var inLines = false, lineIndent = -1, word: (time: Double, text: String)?
+    func flushWord() { if let w = word, !out.isEmpty { out[out.count - 1].words.append(Word(time: w.time, text: w.text)) }; word = nil }
+    for raw in s.components(separatedBy: .newlines) {
+        let indent = raw.prefix { $0 == " " }.count
+        var t = raw.dropFirst(indent)
+        if indent == 0 && !t.hasPrefix("- ") { inLines = t.hasPrefix("lines:"); continue }
+        guard inLines, !t.isEmpty else { continue }
+        let dash = t.hasPrefix("- ")
+        if dash { t = t.dropFirst(2) }
+        if lineIndent < 0, dash { lineIndent = indent }
+        guard let c = t.firstIndex(of: ":") else { continue }
+        let key = t[..<c], val = t[t.index(after: c)...]
+        // "- " items: lines at lineIndent, words deeper. Keys: a line's at lineIndent+2, a word's deeper still.
+        let isWord = dash ? indent > lineIndent : indent > lineIndent + 2
+        if dash { flushWord(); if isWord { word = (0, "") } else { out.append((0, "", [])) } }
+        guard !out.isEmpty else { continue }
+        switch key {
+        case "text": if isWord { word?.text = unquote(val) } else { out[out.count - 1].text = unquote(val) }
+        case "start_ms":
+            let ms = (Double(val.trimmingCharacters(in: .whitespaces)) ?? 0) / 1000
+            if isWord { word?.time = ms } else { out[out.count - 1].time = ms }
+        default: break
+        }
+    }
+    flushWord()
+    return out.enumerated().map { Line(id: $0.offset, time: $0.element.time, text: $0.element.text, words: $0.element.words) }
+}
 
 /// Found lyrics saved to disk (Settings → Offline), one JSON file per song, so replays load instantly and offline.
 enum DiskCache {
@@ -283,15 +359,26 @@ func fetchLyrics(_ t: Track) async -> LR? {
     // without the duration (still exact title/artist/album) gets past that.
     var exact = [q]
     if q["duration"] != nil { var n = q; n["duration"] = nil; exact.append(n) }
-    for q in exact {
-        if let d = await lrclib("get", q), let r = try? JSONDecoder().decode(LR.self, from: d), r.syncedLyrics != nil { return r }
+    var hit: LR?
+    for q in exact where hit == nil {
+        if let d = await lrclib("get", q), let r = try? JSONDecoder().decode(LR.self, from: d), r.syncedLyrics != nil { hit = r }
+    }
+    let diff = { (r: LR) in abs((r.duration ?? 0) - t.duration) }
+    let searches = [["track_name": clean(t.title), "artist_name": t.artist], ["q": "\(t.artist) \(clean(t.title))"]]
+    // The exact album's copy may only be line-synced while another release of the same recording is word-synced
+    // (seen: "Meddle (2016 Remaster)" vs "Meddle [1985, …]"). Same length within 2s → take the word-synced one.
+    if let h = hit {
+        guard h.hasWordSync != true else { return h }
+        guard let d = await lrclib("search", searches[0]), let rs = try? JSONDecoder().decode([LR].self, from: d) else { return h }
+        return rs.filter { $0.hasWordSync == true && $0.syncedLyrics != nil && diff($0) <= 2 }.min { diff($0) < diff($1) } ?? h
     }
 
     var plainHit: LR?
-    for q in [["track_name": clean(t.title), "artist_name": t.artist], ["q": "\(t.artist) \(clean(t.title))"]] {
+    for q in searches {
         guard let d = await lrclib("search", q), let rs = try? JSONDecoder().decode([LR].self, from: d) else { continue }
-        let diff = { (r: LR) in abs((r.duration ?? 0) - t.duration) }
-        if let best = rs.filter({ $0.syncedLyrics != nil }).min(by: { diff($0) < diff($1) }) { return best }
+        let synced = rs.filter { $0.syncedLyrics != nil }
+        if let best = synced.filter({ $0.hasWordSync == true && diff($0) <= 2 }).min(by: { diff($0) < diff($1) })
+            ?? synced.min(by: { diff($0) < diff($1) }) { return best }
         plainHit = plainHit ?? rs.first { $0.plainLyrics != nil }
     }
     return plainHit
@@ -406,14 +493,14 @@ func fetchLyrics(_ t: Track) async -> LR? {
             // First play this session: ask LRCLIB even if the saved copy is showing, so edits still come through.
             guard let r = await fetchLyrics(t) else { if disk == nil { show(nil, for: t) }; return }
             cache[t.key] = r; DiskCache.put(t.key, r)
-            let changed = r.syncedLyrics != disk?.syncedLyrics || r.plainLyrics != disk?.plainLyrics
+            let changed = r.syncedLyrics != disk?.syncedLyrics || r.plainLyrics != disk?.plainLyrics || r.lyricsfile != disk?.lyricsfile
             if disk == nil || (changed && stash == nil) { show(r, for: t) }   // don't swap lyrics under a draft preview
         }
     }
 
     private func show(_ r: LR?, for t: Track) {
         guard track?.key == t.key else { return }
-        lines = r?.syncedLyrics.map(parseLRC) ?? []
+        lines = r?.lines ?? []
         sourcePlain = r?.plainLyrics
         plain = lines.isEmpty ? r?.plainLyrics : nil
         status = r == nil ? "No lyrics found for \(t.artist) – \(t.title)" : ""
@@ -475,18 +562,25 @@ func fetchLyrics(_ t: Track) async -> LR? {
 // MARK: - UI
 
 struct Blur: NSViewRepresentable {
+    var alpha: CGFloat = 1   // set on the view itself; SwiftUI's .opacity doesn't fade a behind-window blur
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = .hudWindow; v.blendingMode = .behindWindow; v.state = .active
         return v
     }
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ v: NSVisualEffectView, context: Context) { v.alphaValue = alpha }
 }
 
 struct ContentView: View {
     @StateObject var m = Model()
     @AppStorage("onTop") var onTop = true
     @AppStorage("textScale") var textScale = 1.0
+    @AppStorage("strip") var strip = false
+    @AppStorage("edgeBlur") var edgeBlur = true
+    @AppStorage("theme") var theme = "system"         // system | light | dark
+    @AppStorage("windowGlass") var windowGlass = true  // frosted glass or solid
+    @AppStorage("blurArea") var blurArea = 0.25
+    @AppStorage("blurStrength") var blurStrength = 0.5
     @State var editor: Editor?
     @State var previewing = false
 
@@ -496,7 +590,7 @@ struct ContentView: View {
             if geo.size.width >= 900 && (editor == nil || previewing) {
                 wide(geo.size)
             } else {
-                compact.frame(width: geo.size.width, height: geo.size.height).background(Blur().ignoresSafeArea())
+                compact.frame(width: geo.size.width, height: geo.size.height).background(windowBackground.ignoresSafeArea())
             }
         }
         .ignoresSafeArea(.container, edges: .top)   // use the title bar row: the buttons sit beside the traffic lights
@@ -508,6 +602,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in setupWindows() }
         .onChange(of: onTop) { _, _ in setupWindows() }
+        .onAppear { Strip.set(strip, m); applyTheme(theme) }
+        .onChange(of: theme) { _, t in applyTheme(t) }
+        .onChange(of: strip) { _, on in Strip.set(on, m) }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { n in
             (n.object as? NSWindow)?.level = .normal
         }
@@ -515,6 +612,35 @@ struct ContentView: View {
     }
 
     // MARK: pieces shared by both layouts
+
+    @ViewBuilder var windowBackground: some View {
+        if windowGlass { Blur() } else { Color(nsColor: .windowBackgroundColor) }
+    }
+
+    /// Nothing playing / looking / not found: one centered icon, a title and a line of help instead of a bare status.
+    @ViewBuilder var emptyState: some View {
+        let (icon, title, detail): (String, String, String) =
+            m.track == nil ? ("music.note", "Nothing playing", "Play a song in Apple Music, Spotify, or YouTube in Chrome or Safari, and its lyrics show up here.")
+            : m.status.hasPrefix("No lyrics") ? ("text.badge.xmark", "No lyrics found", "Nobody has added lyrics for this song yet. You can sync them yourself and share them on LRCLIB.")
+            : ("magnifyingglass", "Looking for lyrics…", "")
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: icon).font(.system(size: 30, weight: .medium)).foregroundStyle(.secondary)
+                .frame(width: 72, height: 72).background(.quaternary.opacity(0.6), in: Circle())
+                .symbolEffect(.pulse, isActive: m.track != nil && title.hasPrefix("Looking"))
+            Text(title).font(.title3.bold())
+            if !detail.isEmpty {
+                Text(detail).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(maxWidth: 300).fixedSize(horizontal: false, vertical: true)
+            }
+            if title == "No lyrics found" && editor == nil {
+                Button("Sync Lyrics…") { editor = Editor(m) }.buttonStyle(.borderedProminent).padding(.top, 4)
+            }
+            Spacer()
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+    }
 
     var artView: some View {
         Group {
@@ -561,17 +687,26 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder func lyricsBody(size: CGFloat, vPad: CGFloat) -> some View {
+    @ViewBuilder func lyricsBody(size: CGFloat, vPad: CGFloat, edgeBlur: Bool = false) -> some View {
         if !m.lines.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: size * 0.6) {
                         ForEach(m.lines) { l in
-                            Text(l.text.isEmpty ? "♪" : l.text)
+                            Group {
+                                if l.id == m.current && !l.words.isEmpty { KaraokeText(line: l, m: m) }
+                                else { Text(l.text.isEmpty ? "♪" : l.text) }
+                            }
                                 .font(.system(size: size, weight: .bold))
                                 .foregroundStyle(l.id == m.current ? Color.primary : Color.secondary)
                                 .opacity(l.id == m.current ? 1 : 0.45)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                // Full screen: lines blur more the deeper they are into the top/bottom `blurArea`; the rest stay sharp.
+                                .visualEffect { [blurArea, blurStrength] c, g in
+                                    guard edgeBlur, let v = g.bounds(of: .scrollView) else { return c.blur(radius: 0) }
+                                    let f = CGRect(origin: .zero, size: g.size), edge = min(f.midY - v.minY, v.maxY - f.midY)
+                                    return c.blur(radius: max(0, 1 - edge / (v.height * blurArea)) * size * 0.5 * blurStrength)
+                                }
                                 .contentShape(Rectangle())
                                 .onTapGesture { m.seekLyric(l.time) }
                                 .id(l.id)
@@ -595,12 +730,7 @@ struct ContentView: View {
             }
             .mask(edgeFade(size * 1.3))
         } else {
-            VStack {
-                Spacer()
-                Text(m.status).foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
-                Spacer()
-            }
-            .frame(maxWidth: .infinity)
+            emptyState
         }
     }
 
@@ -610,7 +740,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             // Buttons sit in the title bar row, next to the traffic lights, so the title gets the full width.
             HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32)
-            HStack(spacing: 12) {
+            if m.track != nil { HStack(spacing: 12) {
                 artView.frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 2) {
                     Marquee(text: m.track?.title ?? "Lyrics").font(.headline)
@@ -618,7 +748,7 @@ struct ContentView: View {
                     Text(m.track?.source ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            .padding(.horizontal, 16).padding(.bottom, 8)
+            .padding(.horizontal, 16).padding(.bottom, 8) }
 
             UpdateBanner()
             previewBanner
@@ -632,7 +762,15 @@ struct ContentView: View {
         }
     }
 
-    func wide(_ s: CGSize) -> some View {
+    @ViewBuilder func wide(_ s: CGSize) -> some View {
+        if m.track == nil {   // full screen with nothing playing: just the message
+            emptyState.frame(width: s.width, height: s.height)
+                .overlay(alignment: .top) { HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32) }
+                .background(artBackground).environment(\.colorScheme, .dark)
+        } else { widePlaying(s) }
+    }
+
+    func widePlaying(_ s: CGSize) -> some View {
         let side = min(s.height * 0.5, s.width * 0.3)
         let subtitle = [m.track?.artist, m.track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
         return HStack(spacing: 56) {
@@ -648,7 +786,7 @@ struct ContentView: View {
             }
             .frame(width: side)
             .frame(maxWidth: .infinity)
-            lyricsBody(size: 34 * textScale, vPad: s.height * 0.4)
+            lyricsBody(size: 34 * textScale, vPad: s.height * 0.4, edgeBlur: edgeBlur)
                 .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 56)
@@ -701,6 +839,246 @@ struct ContentView: View {
             w.collectionBehavior.insert(.fullScreenPrimary)
         }
     }
+}
+
+/// The playing line of word-synced lyrics: sung words are bright, the word being sung fades in.
+struct KaraokeText: View {
+    let line: Line
+    @ObservedObject var m: Model
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0 / 30)) { _ in
+            let pos = m.position - m.offset - m.global
+            line.words.indices.reduce(Text("")) { acc, i in
+                let w = line.words[i]
+                let next = i + 1 < line.words.count ? line.words[i + 1].time : w.time + 0.5
+                let p = min(max((pos - w.time) / max(min(next - w.time, 0.5), 0.05), 0), 1)
+                return acc + Text(w.text).foregroundStyle(Color.primary.opacity(0.35 + 0.65 * p))
+            }
+        }
+    }
+}
+
+/// "Word synced" pill, shown while the lyrics light up word by word.
+struct WordSyncBadge: View {
+    var big = false
+    var body: some View {
+        Text("Word synced")
+            .font(.system(size: big ? 12 : 10, weight: .semibold))
+            .foregroundStyle(.black.opacity(0.8))
+            .padding(.horizontal, big ? 9 : 6).padding(.vertical, big ? 3 : 2)
+            .background(LinearGradient(colors: [Color(red: 0.99, green: 0.83, blue: 0.30),   // amber
+                                                Color(red: 0.99, green: 0.55, blue: 0.55),   // coral: no muddy gray in the middle
+                                                Color(red: 0.75, green: 0.52, blue: 0.99)],  // violet
+                                       startPoint: .leading, endPoint: .trailing), in: Capsule())
+            .help("These lyrics have timing for every word, so each word lights up as it's sung.")
+    }
+}
+
+func applyTheme(_ t: String) {
+    NSApp.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
+}
+
+// MARK: - Floating strip
+
+/// One line of lyrics floating above everything, full-screen apps included. Drag it anywhere; it remembers where.
+@MainActor enum Strip {
+    static var panel: NSPanel?
+    static let scales = 0.5...1.5
+    static var scale: Double { UserDefaults.standard.object(forKey: "stripScale") as? Double ?? 1 }
+    static var size: CGSize { CGSize(width: 760 * scale, height: 110 * scale) }
+    /// Text and strip grow together, around the strip's center.
+    static func resize() {
+        guard let p = panel else { return }
+        let c = NSPoint(x: p.frame.midX, y: p.frame.midY)
+        p.setFrame(NSRect(x: c.x - size.width / 2, y: c.y - size.height / 2, width: size.width, height: size.height), display: true)
+    }
+    static func set(_ on: Bool, _ m: Model) {
+        guard on else { panel?.orderOut(nil); return }
+        if panel == nil {
+            let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            // Above games' own full screen: Minecraft (GLFW) puts its window at 25, the same as .statusBar (measured),
+            // and the active app wins a tie.
+            p.level = .popUpMenu
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.hidesOnDeactivate = false
+            p.contentView = DragHost(rootView: StripView(m: m))
+            if !p.setFrameUsingName("strip"), let v = NSScreen.main?.visibleFrame {
+                p.setFrameOrigin(NSPoint(x: v.midX - size.width / 2, y: v.minY + 40))
+            }
+            p.setFrameAutosaveName("strip")
+            resize()   // the saved frame may be from another size
+            panel = p
+        }
+        panel?.orderFrontRegardless()
+    }
+}
+
+/// The strip never becomes the active window, so clicks must count on the first press.
+final class DragHost<V: View>: NSHostingView<V> { override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } }
+
+struct StripView: View {
+    @ObservedObject var m: Model
+    @AppStorage("stripScale") var sc = 1.0
+    @AppStorage("stripOpacity") var bg = 0.6
+    @AppStorage("stripFit") var fit = false
+    @AppStorage("stripBG") var bgStyle = "dark"   // none | dark | glass
+    @AppStorage("stripColor") var color = "white"   // white | invert | auto
+    @AppStorage("stripInvertBoost") var boost = 0.5
+    var invert: Bool { color != "white" && InvertBackdrop.available }   // letters drawn from the screen behind
+    @State private var grab: CGPoint?   // mouse position relative to the panel's corner while dragging
+
+    /// Wide enough for the big line and the small one under it, plus padding.
+    var fitWidth: CGFloat {
+        func width(_ i: Int) -> CGFloat {
+            guard m.lines.indices.contains(i) else { return 0 }
+            let t = m.lines[i].text.isEmpty ? "♪" : m.lines[i].text
+            return (t as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 28 * sc, weight: .bold)]).width
+        }
+        guard fit else { return 760 * sc }
+        return min(760 * sc, max(width(m.current), width(m.current + 1) * 0.62, 72 * sc) + 48 * sc)
+    }
+
+    var lines: some View {
+        // Lines sit in slots by distance from the playing one: −1 gone above, 0 big, 1 small below, 2 hidden below.
+        // Each line keeps its identity, so when the playing line changes, the small one slides up and grows into
+        // the big spot while the old one slides out the top.
+        let w = 712 * sc
+        return ZStack {
+            ForEach(m.lines.filter { (m.current - 1)...(m.current + 2) ~= $0.id }) { l in
+                let k = l.id - m.current
+                Group {
+                    if l.words.isEmpty { Text(l.text.isEmpty ? "♪" : l.text) } else { KaraokeText(line: l, m: m) }
+                }
+                .font(.system(size: 28 * sc, weight: .bold))
+                .lineLimit(1).minimumScaleFactor(0.5)
+                .frame(width: w)
+                .shadow(color: .black.opacity(invert ? 0 : 0.6), radius: 4)   // inverted: a shadow would invert a halo too
+                .scaleEffect(k == 0 ? 1 : 0.62)
+                .opacity(k == 0 ? 1 : k == 1 ? (invert ? 0.9 : 0.55) : 0)   // inverted: a faint mask = a faint inversion
+                .offset(y: CGFloat([-1: -62, 0: -12, 1: 26, 2: 62][k] ?? 0) * sc)
+            }
+        }
+        .frame(width: w, height: 86 * sc)
+        .clipped()
+        .animation(.easeInOut(duration: 0.45), value: m.current)
+    }
+
+    var body: some View {
+        Group {
+            // Inverted / auto: the letters are holes showing the screen behind them, recolored.
+            if invert {
+                InvertBackdrop(auto: color == "auto", boost: boost, sc: sc).frame(width: 712 * sc, height: 86 * sc).mask { lines }
+            } else { lines }
+        }
+        .padding(.horizontal, 24 * sc).padding(.vertical, 12 * sc)
+        .frame(width: 760 * sc, height: 110 * sc)
+        // The backing hugs the visible lines and resizes with them. At 0 there's none at all; drag by the text then.
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 18 * sc)
+            let a = m.lines.isEmpty || bgStyle == "none" ? 0 : bg
+            Group {
+                if a == 0 { Color.clear } else if bgStyle == "glass" { Blur(alpha: a).clipShape(shape) } else { shape.fill(.black.opacity(a)) }
+            }
+            .frame(width: fitWidth, height: 110 * sc)
+            .animation(.easeInOut(duration: 0.45), value: fitWidth)
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 1).onChanged { _ in
+            guard let p = Strip.panel else { return }
+            let mouse = NSEvent.mouseLocation
+            if grab == nil { grab = CGPoint(x: mouse.x - p.frame.minX, y: mouse.y - p.frame.minY) }
+            if let g = grab { p.setFrameOrigin(NSPoint(x: mouse.x - g.x, y: mouse.y - g.y)) }
+        }.onEnded { _ in grab = nil })
+        .environment(\.colorScheme, .dark)
+        .onChange(of: sc) { _, _ in Strip.resize() }
+        .contextMenu {
+            Button("Bigger") { sc = min(sc + 0.1, Strip.scales.upperBound) }.disabled(sc >= Strip.scales.upperBound)
+            Button("Smaller") { sc = max(sc - 0.1, Strip.scales.lowerBound) }.disabled(sc <= Strip.scales.lowerBound)
+            Divider()
+            Button("Hide Floating Lyrics") { UserDefaults.standard.set(false, forKey: "strip") }
+        }
+    }
+}
+
+/// Experimental: shows what's behind the window, color-inverted. Built on CABackdropLayer, the private layer behind
+/// NSVisualEffectView's blur, with an invert filter instead of a blur. Not public API, so it may stop working in a
+/// future macOS; `available` is false (and the strip falls back to plain text) if the classes are gone.
+struct InvertBackdrop: NSViewRepresentable {
+    var auto = false    // black or white, whichever reads best over the (blurred) background
+    var boost: Double   // 0 = plain invert; toward 1 = more contrast, less color, so grays don't invert to gray
+    var sc = 1.0
+    static let backdrop = NSClassFromString("CABackdropLayer") as? CALayer.Type
+    static let filter = NSClassFromString("CAFilter") as? NSObject.Type
+    static var available: Bool { backdrop != nil && filter != nil }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(); v.wantsLayer = true
+        guard let B = Self.backdrop else { return v }
+        let l = B.init()
+        l.setValue(true, forKey: "windowServerAware")   // sample other apps' windows, like a behind-window blur
+        l.frame = v.bounds; l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        v.layer?.addSublayer(l)
+        apply(l)
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) { if let l = v.layer?.sublayers?.first { apply(l) } }
+
+    static func make(_ type: String) -> NSObject? {
+        filter?.perform(NSSelectorFromString("filterWithType:"), with: type)?.takeUnretainedValue() as? NSObject
+    }
+
+    /// Invert, then a color matrix: blend toward gray by `boost` and stretch contrast around the middle, so a
+    /// mid-gray background (which inverts to mid-gray) gets text pushed clearly darker or lighter than it.
+    /// If the matrix filter isn't accepted, it's just the plain invert.
+    func apply(_ l: CALayer) {
+        // Auto: blur first so the choice follows the area's average brightness (letters don't flicker between
+        // black and white over busy backgrounds), then dark background → white, light → black.
+        if auto, let blur = Self.make("gaussianBlur"), let cm = Self.make("colorMatrix") {
+            blur.setValue(6 * sc, forKey: "inputRadius")   // 20 left letters near a sharp light/dark edge stuck in gray
+            var m = autoMatrix()
+            cm.setValue(NSValue(bytes: &m, objCType: "{CAColorMatrix=ffffffffffffffffffff}"), forKey: "inputColorMatrix")
+            l.filters = [blur, cm]
+            return
+        }
+        guard let inv = Self.make("colorInvert") else { return }
+        var fs: [NSObject] = [inv]
+        if boost > 0, let cm = Self.make("colorMatrix") {
+            fs.append(cm)
+            cm.setValue(Self.matrix(boost), forKey: "inputColorMatrix")
+        }
+        l.filters = fs
+    }
+
+    /// CAColorMatrix: 4 rows (r, g, b, a) of 4 weights + an offset.
+    static func matrix(_ boost: Double) -> NSValue {
+        var m = contrastMatrix(boost)
+        return NSValue(bytes: &m, objCType: "{CAColorMatrix=ffffffffffffffffffff}")
+    }
+}
+
+/// Gray from brightness, flipped and stretched steeply around the middle: ≈ white over dark, black over light.
+func autoMatrix(steep k: Float = 20) -> [Float] {
+    let lum: [Float] = [0.2126, 0.7152, 0.0722]
+    var m = [Float](repeating: 0, count: 20)
+    for r in 0..<3 {
+        for c in 0..<3 { m[r * 5 + c] = -k * lum[c] }
+        m[r * 5 + 4] = 0.5 * k + 0.5
+    }
+    m[18] = 1
+    return m
+}
+
+func contrastMatrix(_ boost: Double) -> [Float] {
+    let s = Float(boost), k = 1 + 5 * s, lum: [Float] = [0.2126, 0.7152, 0.0722]
+    var m = [Float](repeating: 0, count: 20)
+    for r in 0..<3 {
+        for c in 0..<3 { m[r * 5 + c] = k * ((r == c ? 1 - s : 0) + s * lum[c]) }
+        m[r * 5 + 4] = 0.5 * (1 - k)
+    }
+    m[18] = 1   // alpha unchanged
+    return m
 }
 
 /// Borderless icon button with a real click target and a hover/press highlight (bare SF Symbols are tiny to hit).
@@ -781,19 +1159,139 @@ func marqueeOffset(elapsed: Double, travel: CGFloat, speed: CGFloat, pause: Doub
 let textScales = 0.7...1.6
 func clampScale(_ v: Double) -> Double { (min(max(v, textScales.lowerBound), textScales.upperBound) * 10).rounded() / 10 }
 
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case general = "General", lyrics = "Lyrics", floating = "Floating Lyrics", offline = "Offline"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .lyrics: "quote.bubble"
+        case .floating: "rectangle.on.rectangle"
+        case .offline: "arrow.down.circle"
+        }
+    }
+}
+
+/// Accent-blue SF Symbol on a pale tile.
+struct IconTile: View {
+    let icon: String
+    var body: some View {
+        Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.accentColor)
+            .frame(width: 28, height: 28).background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+/// A settings row: icon, title, optional explanation underneath, control on the right.
+struct SettingRow<C: View>: View {
+    let icon: String, title: String
+    var detail: String? = nil
+    @ViewBuilder var control: C
+    var body: some View {
+        HStack(spacing: 12) {
+            IconTile(icon: icon)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Spacer(minLength: 12)
+            control
+        }
+    }
+}
+
+/// A labeled slider row that indents under the row it belongs to.
+struct SliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var body: some View {
+        LabeledContent { Slider(value: $value, in: range).frame(width: 200) } label: {
+            Text(title).padding(.leading, 36)
+        }
+    }
+}
+
 struct SettingsView: View {
-    @AppStorage("globalOffset") private var global = 0.0
-    @AppStorage("textScale") private var textScale = 1.0
-    @AppStorage("offlineCache") private var offline = true
+    @State private var pane: SettingsPane? = .general
+    var body: some View {
+        NavigationSplitView {
+            List(SettingsPane.allCases, selection: $pane) { p in
+                Label(p.rawValue, systemImage: p.icon).tag(p)   // sidebar symbols are blue, white when selected
+            }
+            .navigationSplitViewColumnWidth(190)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            Group {
+                switch pane ?? .general {
+                case .general: GeneralPane()
+                case .lyrics: LyricsPane()
+                case .floating: FloatingPane()
+                case .offline: OfflinePane()
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle((pane ?? .general).rawValue)
+        }
+        .frame(width: 700, height: 520)
+    }
+}
+
+struct GeneralPane: View {
+    @AppStorage("theme") private var theme = "system"
+    @AppStorage("windowGlass") private var windowGlass = true
     @AppStorage("autoUpdateCheck") private var autoUpdate = true
     @AppStorage("scrollTitles") private var scrollTitles = true
-    @State private var cache = DiskCache.stats()
+    @ObservedObject private var u = Updater.shared
+    var body: some View {
+        Form {
+            Section("Appearance") {
+                SettingRow(icon: "circle.lefthalf.filled", title: "Theme",
+                           detail: "Applies to Lyrics' own windows. Full screen always stays dark.") {
+                    Picker("", selection: $theme) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+                SettingRow(icon: "square.stack.3d.down.forward", title: "Window background",
+                           detail: windowGlass ? "See-through, blurring what's behind the window." : "A plain, opaque background.") {
+                    Picker("", selection: $windowGlass) {
+                        Text("Frosted glass").tag(true)
+                        Text("Solid").tag(false)
+                    }.labelsHidden().fixedSize()
+                }
+            }
+            Section("Updates") {
+                SettingRow(icon: "arrow.triangle.2.circlepath", title: "Check for updates automatically",
+                           detail: "Looks for a new version on GitHub when the app opens.") { Toggle("", isOn: $autoUpdate).labelsHidden() }
+                SettingRow(icon: "info.circle", title: "Version \(u.current)",
+                           detail: u.status.isEmpty ? nil : u.status) {
+                    Button("Check Now") { Task { await u.check(manual: true) } }
+                }
+            }
+            Section("Song info") {
+                SettingRow(icon: "text.line.first.and.arrowtriangle.forward", title: "Scroll long song titles",
+                           detail: "Titles too long for the window slide across instead of being cut off.") {
+                    Toggle("", isOn: $scrollTitles).labelsHidden()
+                }
+            }
+        }
+    }
+}
+
+struct LyricsPane: View {
+    @AppStorage("globalOffset") private var global = 0.0
+    @AppStorage("textScale") private var textScale = 1.0
+    @AppStorage("edgeBlur") private var edgeBlur = true
+    @AppStorage("blurArea") private var blurArea = 0.25
+    @AppStorage("blurStrength") private var blurStrength = 0.5
     func set(_ v: Double) { global = (min(max(v, -2), 2) * 100).rounded() / 100 }
 
     var body: some View {
         Form {
-            Section {
-                LabeledContent("Lyrics offset, all songs") {
+            Section("Timing") {
+                SettingRow(icon: "clock", title: "Offset for all songs",
+                           detail: "+ shows lyrics later. Use it when lyrics run early on every song, like Bluetooth or AirPods delay (try +0.20). For one song, use − / + under the player; that's added on top.") {
                     HStack(spacing: 4) {
                         Button { set(global - 0.05) } label: { Image(systemName: "minus") }
                         Text(String(format: "%+.2fs", global)).monospacedDigit().frame(width: 56)
@@ -801,12 +1299,11 @@ struct SettingsView: View {
                         Button("Reset") { set(0) }.disabled(global == 0)
                     }
                 }
-                Slider(value: Binding(get: { global }, set: { set($0) }), in: -2...2)
-                Text("+ shows lyrics later. Use it when lyrics run early on every song, like the delay from Bluetooth or AirPods (try +0.20). For one song, use − / + under the player; that's added on top.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Slider(value: Binding(get: { global }, set: { set($0) }), in: -2...2).padding(.leading, 36)
             }
-            Section {
-                LabeledContent("Lyrics text size") {
+            Section("Text") {
+                SettingRow(icon: "textformat.size", title: "Text size in the lyrics window",
+                           detail: "Also in the View menu: ⌘= bigger, ⌘− smaller, ⌘0 default.") {
                     HStack(spacing: 4) {
                         Text("\(Int((textScale * 100).rounded()))%").monospacedDigit().frame(width: 48)
                         Button("Reset") { textScale = 1 }.disabled(textScale == 1)
@@ -815,29 +1312,95 @@ struct SettingsView: View {
                 Slider(value: Binding(get: { textScale }, set: { textScale = clampScale($0) }), in: textScales) {
                     EmptyView()
                 } minimumValueLabel: { Image(systemName: "textformat.size.smaller") } maximumValueLabel: { Image(systemName: "textformat.size.larger") }
-                Text("Also in the View menu: ⌘= bigger, ⌘− smaller, ⌘0 default.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.leading, 36)
             }
-            Section("Optional features") {
-                Toggle("Save lyrics for offline use", isOn: $offline)
-                LabeledContent {
-                    Button("Clear") { DiskCache.clear(); cache = DiskCache.stats() }.disabled(cache.songs == 0)
-                } label: {
-                    Text("Songs played before load instantly, even without internet.")
-                    Text("\(cache.songs) songs, \(ByteCountFormatter.string(fromByteCount: Int64(cache.bytes), countStyle: .file))")
+            Section("Full screen") {
+                SettingRow(icon: "drop", title: "Blur lyrics near the top and bottom",
+                           detail: "Lines soften as they scroll toward the edges. The lines you're about to sing stay sharp.") {
+                    Toggle("", isOn: $edgeBlur).labelsHidden()
                 }
-                Toggle("Scroll long song titles", isOn: $scrollTitles)
-                Toggle("Check for updates automatically", isOn: $autoUpdate)
-                LabeledContent {
-                    Button("Check Now") { Task { await Updater.shared.check(manual: true) } }
-                } label: {
-                    Text("Looks for a new version on GitHub when the app opens.")
+                if edgeBlur {
+                    SliderRow(title: "Area: \(Int((blurArea * 100).rounded()))% from each edge", value: $blurArea, range: 0.05...0.45)
+                    SliderRow(title: "Strength: \(Int((blurStrength * 100).rounded()))%", value: $blurStrength, range: 0...1)
                 }
             }
         }
-        .formStyle(.grouped)
+    }
+}
+
+struct FloatingPane: View {
+    @AppStorage("strip") private var strip = false
+    @AppStorage("stripScale") private var stripScale = 1.0
+    @AppStorage("stripColor") private var stripColor = "white"
+    @AppStorage("stripInvertBoost") private var boost = 0.5
+    @AppStorage("stripBG") private var bgStyle = "dark"
+    @AppStorage("stripOpacity") private var bgAmount = 0.6
+    @AppStorage("stripFit") private var fit = false
+
+    var body: some View {
+        Form {
+            Section {
+                SettingRow(icon: "rectangle.on.rectangle", title: "Show floating lyrics",
+                           detail: "One line of lyrics above every app, even full-screen ones. Drag it anywhere; right-click for options. Shortcut: ⇧⌘F.") {
+                    Toggle("", isOn: $strip).labelsHidden()
+                }
+                SettingRow(icon: "arrow.up.left.and.arrow.down.right", title: "Size: \(Int((stripScale * 100).rounded()))%",
+                           detail: "Text and strip grow together.") {
+                    Slider(value: $stripScale, in: Strip.scales).frame(width: 200)
+                }
+            }
+            Section("Text color") {
+                SettingRow(icon: "paintpalette", title: "Lyrics color",
+                           detail: stripColor == "white" ? nil
+                             : stripColor == "invert" ? "Each letter shows the screen behind it with colors flipped. Experimental."
+                             : "Black over light backgrounds, white over dark ones. Experimental.") {
+                    Picker("", selection: $stripColor) {
+                        Text("White").tag("white")
+                        Text("Inverted").tag("invert")
+                        Text("Auto black or white").tag("auto")
+                    }.labelsHidden().fixedSize()
+                }
+                if stripColor == "invert" {
+                    SliderRow(title: "Readability boost: \(Int((boost * 100).rounded()))%", value: $boost, range: 0...1)
+                }
+            }
+            Section("Background") {
+                SettingRow(icon: "square.on.square", title: "Background behind the lyrics") {
+                    Picker("", selection: $bgStyle) {
+                        Text("None").tag("none")
+                        Text("Dark").tag("dark")
+                        Text("Frosted glass").tag("glass")
+                    }.labelsHidden().fixedSize()
+                }
+                if bgStyle != "none" {
+                    SliderRow(title: "Strength: \(Int((bgAmount * 100).rounded()))%", value: $bgAmount, range: 0.05...1)
+                    SettingRow(icon: "arrow.left.and.right", title: "Fit to the lyrics",
+                               detail: "The background is only as wide as the line, instead of the whole strip.") {
+                        Toggle("", isOn: $fit).labelsHidden()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct OfflinePane: View {
+    @AppStorage("offlineCache") private var offline = true
+    @State private var cache = DiskCache.stats()
+    var body: some View {
+        Form {
+            Section {
+                SettingRow(icon: "arrow.down.circle", title: "Save lyrics for offline use",
+                           detail: "Songs you've played before load instantly, even without internet.") {
+                    Toggle("", isOn: $offline).labelsHidden()
+                }
+                SettingRow(icon: "internaldrive", title: "Saved lyrics",
+                           detail: "\(cache.songs) songs, \(ByteCountFormatter.string(fromByteCount: Int64(cache.bytes), countStyle: .file))") {
+                    Button("Clear") { DiskCache.clear(); cache = DiskCache.stats() }.disabled(cache.songs == 0)
+                }
+            }
+        }
         .onAppear { cache = DiskCache.stats() }
-        .frame(width: 420)
     }
 }
 
@@ -859,6 +1422,8 @@ struct Controls: View {
     }
 
     /// This song's offset (remembered per song). The all-songs offset lives in Settings.
+    var wordSynced: Bool { m.lines.contains { !$0.words.isEmpty } }
+
     var offsetControl: some View {
         HStack(spacing: 0) {
             Button { m.setOffset(m.offset - 0.25) } label: { Image(systemName: "minus") }.help("This song's lyrics earlier")
@@ -940,11 +1505,11 @@ struct Controls: View {
                     HStack(spacing: 0) {
                         if m.lines.isEmpty { Color.clear.frame(width: 96, height: 1) } else { offsetControl }
                         Spacer(minLength: 8); transport; Spacer(minLength: 8)
-                        Color.clear.frame(width: 96, height: 1)
+                        Group { if wordSynced { WordSyncBadge() } else { Color.clear.frame(height: 1) } }.frame(width: 96)
                     }
                     VStack(spacing: 2) {
                         transport
-                        if !m.lines.isEmpty { offsetControl }
+                        if !m.lines.isEmpty { HStack(spacing: 8) { offsetControl; if wordSynced { WordSyncBadge() } } }
                     }
                 }
             }
@@ -962,7 +1527,7 @@ struct Controls: View {
                     }
                     .font(.caption).foregroundStyle(.secondary)
                 }
-                if !m.lines.isEmpty { offsetControl }
+                if !m.lines.isEmpty { HStack(spacing: 8) { offsetControl; if wordSynced { WordSyncBadge() } } }
             }
         }
     }
@@ -970,6 +1535,7 @@ struct Controls: View {
 
 struct LyricsApp: App {
     @AppStorage("textScale") var textScale = 1.0
+    @AppStorage("strip") var strip = false
 
     var body: some Scene {
         WindowGroup { ContentView() }
@@ -985,6 +1551,8 @@ struct LyricsApp: App {
                     Button("Smaller Text") { textScale = clampScale(textScale - 0.1) }.keyboardShortcut("-")
                         .disabled(textScale <= textScales.lowerBound)
                     Button("Default Text Size") { textScale = 1 }.keyboardShortcut("0")
+                    Divider()
+                    Toggle("Floating Lyrics", isOn: $strip).keyboardShortcut("f", modifiers: [.command, .shift])
                     Divider()
                 }
                 CommandGroup(before: .windowList) { SyncedSongsCommand(); Divider() }
@@ -1841,6 +2409,38 @@ func selfTest() {
     precondition(l.map(\.text) == ["Hello", "", "Chorus", "Chorus"])
     precondition(lrcTag("al", in: "[ar:X]\n[al: Some EP ]\n[00:01.00]a") == "Some EP")
     precondition(lrcTag("al", in: "[00:01.00]a") == nil)
+    let w = parseLRC("[00:10.00]<00:10.00>Hello <00:10.50>big <00:11.00>world<00:12.00>\n[00:20.00]Plain line")
+    precondition(w[0].text == "Hello big world" && w[0].words.map(\.time) == [10, 10.5, 11], "words \(w[0].words)")
+    precondition(w[1].text == "Plain line" && w[1].words.isEmpty)
+    precondition(parseLRC("[00:05.00]Hey <00:05.80>there")[0].words.map(\.time) == [5, 5.8])
+    // Boost matrix applied to an inverted color: gray stays put (it's the pivot), off-gray moves away from it.
+    func boosted(_ c: Float, _ b: Double) -> Float { let m = contrastMatrix(b); return (m[0] + m[1] + m[2]) * c + m[4] }
+    precondition(abs(boosted(0.5, 1) - 0.5) < 0.001 && boosted(0.45, 1) < 0.25 && boosted(0.45, 0) == 0.45)
+    func auto(_ g: Float) -> Float { let m = autoMatrix(); return min(max((m[0] + m[1] + m[2]) * g + m[4], 0), 1) }
+    precondition(auto(0.1) == 1 && auto(0.9) == 0, "auto: dark → white, light → black")
+    let lf = parseLyricsfile("""
+    version: '1.0'
+    metadata:
+      title: T
+    lines:
+    - text: As I reach
+      start_ms: 4120
+      end_ms: 8960
+      words:
+      - text: 'As '
+        start_ms: 4120
+      - text: 'I '
+        start_ms: 4200
+      - text: reach
+        start_ms: 4240
+    - text: ''
+      start_ms: 9000
+    - text: 'Breakin'' it'
+      start_ms: 15350
+    """)
+    precondition(lf.count == 3 && lf[0].text == "As I reach" && lf[0].time == 4.12, "lyricsfile lines \(lf.map(\.text))")
+    precondition(lf[0].words.map(\.text) == ["As ", "I ", "reach"] && lf[0].words.map(\.time) == [4.12, 4.2, 4.24])
+    precondition(lf[1].text == "" && lf[1].words.isEmpty && lf[2].text == "Breakin' it" && lf[2].id == 2)
     precondition(clean("Song (Official Music Video)") == "Song")
     precondition(clean("Song (feat. Someone)") == "Song")
     precondition(clean("Song - Remastered 2011") == "Song")
