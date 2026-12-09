@@ -30,3 +30,4 @@ Not planned: Apple Developer ID ($99/yr, too expensive). So the app stays ad-hoc
 - [x] ♪ breaks after syncing, open/drag in `.lrc` files, Intel support (universal build), What's New in the update banner (0.3.2)
 - [x] Floating lyrics over any app, word-by-word highlighting (LRCLIB word sync), full-screen edge blur, redesigned Settings with themes, empty screens (0.4.0)
 - [x] Word-by-word editor (optional, with held notes), Apple Music-style word highlight with glow on held notes (0.5.0)
+- [x] Line-sync-only and badge toggles, word tap delay, full-screen no-lyrics layout, smooth background fades (0.6.0)

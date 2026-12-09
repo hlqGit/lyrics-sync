@@ -407,6 +407,8 @@ func fetchLyrics(_ t: Track) async -> LR? {
     /// Settings → offset for every song (Bluetooth/AirPods delay). Editor stamps exclude it: it's this Mac, not the song.
     var global: Double { UserDefaults.standard.double(forKey: "globalOffset") }
     @Published var art: NSImage?
+    @Published var bgArt: NSImage?
+    @Published var bgPrev: NSImage?   // full-screen background: kept until the next art arrives, so it blends song to song
     @Published var artTint: Color?   // sliders in the wide layout match the album
     @Published private(set) var playing = false
     @Published var extras = Extras()
@@ -417,6 +419,7 @@ func fetchLyrics(_ t: Track) async -> LR? {
     // asked for until the player confirms it, or this deadline passes.
     private var expect: (playing: Bool, until: Date)?
     private var cache: [String: LR?] = [:]
+    private var arts: [String: NSImage] = [:]   // same album = same image object, so the background doesn't redraw
     private var swaps: Set<String> = []   // keys of YouTube tracks LRCLIB knows as "Song - Artist"; shown swapped
     private var stash: (lines: [Line], plain: String?, offset: Double)?   // real lyrics, saved during a draft preview
 
@@ -488,10 +491,11 @@ func fetchLyrics(_ t: Track) async -> LR? {
     private func loadContent(_ t: Track) {
         Task {
             guard let u = t.artURL.isEmpty ? await itunesArt(t) : t.artURL else { return }
-            var img: NSImage?
+            var img = arts[u]
             for c in artCandidates(u) where img == nil { img = await fetchImage(c) }
+            if let img { arts[u] = img }
             guard let img, track?.key == t.key else { return }
-            art = img
+            art = img; if img !== bgArt { bgPrev = bgArt; bgArt = img }
             artTint = art.flatMap(artTintHSB).map { Color(hue: $0.h, saturation: $0.s, brightness: $0.b) }
         }
         Task {
@@ -591,8 +595,10 @@ struct ContentView: View {
     @AppStorage("windowGlass") var windowGlass = true  // frosted glass or solid
     @AppStorage("blurArea") var blurArea = 0.25
     @AppStorage("blurStrength") var blurStrength = 0.5
+    @AppStorage("lineOnly") var lineOnly = false   // ignore word timing: plain line-by-line
     @State var editor: Editor?
     @State var previewing = false
+    @State var centered = false   // full screen, no lyrics: player in the middle until a song has lyrics again
 
     var body: some View {
         GeometryReader { geo in
@@ -704,7 +710,7 @@ struct ContentView: View {
                     LazyVStack(alignment: .leading, spacing: size * 0.6) {
                         ForEach(m.lines) { l in
                             Group {
-                                if l.id == m.current && !l.words.isEmpty { KaraokeText(line: l, m: m, size: size) }
+                                if l.id == m.current && !l.words.isEmpty && !lineOnly { KaraokeText(line: l, m: m, size: size) }
                                 else { Text(l.text.isEmpty ? "♪" : l.text) }
                             }
                                 .font(.system(size: size, weight: .bold))
@@ -773,16 +779,23 @@ struct ContentView: View {
     }
 
     @ViewBuilder func wide(_ s: CGSize) -> some View {
-        if m.track == nil {   // full screen with nothing playing: just the message
-            emptyState.frame(width: s.width, height: s.height)
-                .overlay(alignment: .top) { HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32) }
-                .background(artBackground).environment(\.colorScheme, .dark)
-        } else { widePlaying(s) }
+        Group {
+            if m.track == nil {   // full screen with nothing playing: just the message
+                emptyState.frame(width: s.width, height: s.height)
+                    .overlay(alignment: .top) { HStack { Spacer(); toolbarButtons }.padding(.horizontal, 10).frame(height: 32) }
+                    .environment(\.colorScheme, .dark)
+            } else { widePlaying(s) }
+        }
+        .background(artBackground)
     }
 
     func widePlaying(_ s: CGSize) -> some View {
         let side = min(s.height * 0.5, s.width * 0.3)
         let subtitle = [m.track?.artist, m.track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
+        // No lyrics: the player slides to the middle, with a small note and button under it. It stays there while
+        // the next song is looked up, and slides back only once a song has lyrics.
+        let has = !m.lines.isEmpty || m.plain != nil
+        let none = !has && m.status.hasPrefix("No lyrics")
         return HStack(spacing: 56) {
             VStack(alignment: .leading, spacing: 24) {
                 artView.frame(width: side, height: side)
@@ -794,11 +807,29 @@ struct ContentView: View {
                 }
                 if m.track != nil { Controls(m: m, spaceKey: editor == nil || previewing, big: true, tint: m.artTint ?? .white) }
             }
+            .overlay(alignment: .bottom) {
+                if centered {
+                    VStack(spacing: 8) {
+                        Text(none ? "No lyrics found" : "Looking for lyrics…").font(.callout).foregroundStyle(.secondary)
+                        if editor == nil { Button("Sync Lyrics…") { editor = Editor(m) }.controlSize(.small).opacity(none ? 1 : 0) }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 28)
+                    .frame(height: 0, alignment: .top)   // hangs below the player without taking up height
+                    .transition(.opacity)
+                }
+            }
             .frame(width: side)
             .frame(maxWidth: .infinity)
-            lyricsBody(size: 34 * textScale, vPad: s.height * 0.4, edgeBlur: edgeBlur)
-                .frame(maxWidth: .infinity)
+            if !centered {
+                lyricsBody(size: 34 * textScale, vPad: s.height * 0.4, edgeBlur: edgeBlur)
+                    .frame(maxWidth: .infinity)
+                    .transition(.opacity)
+            }
         }
+        .onAppear { centered = none }
+        .onChange(of: none) { _, n in if n && !centered { withAnimation(.easeInOut(duration: 0.35)) { centered = true } } }
+        .onChange(of: has) { _, h in if h && centered { withAnimation(.easeInOut(duration: 0.35)) { centered = false } } }
         .padding(.horizontal, 56)
         .frame(width: s.width, height: s.height)
         .overlay(alignment: .top) {
@@ -808,7 +839,6 @@ struct ContentView: View {
                 previewBanner
             }
         }
-        .background(artBackground)
         .environment(\.colorScheme, .dark)
     }
 
@@ -816,15 +846,14 @@ struct ContentView: View {
     var artBackground: some View {
         ZStack {
             Color.black
-            if let a = m.art {
+            ForEach([m.bgPrev, m.bgArt].compactMap { $0 }, id: \.self) { a in
                 Image(nsImage: a).resizable().aspectRatio(contentMode: .fill)
-                    .blur(radius: 90).saturation(1.3).opacity(0.85)
-                    .id(m.track?.key)
-                    .transition(.opacity)
+                    .blur(radius: 90, opaque: true).saturation(1.3).opacity(0.85)
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
             Color.black.opacity(0.3)
         }
-        .animation(.easeInOut(duration: 0.8), value: m.art)
+        .animation(.easeInOut(duration: 1.2), value: m.bgArt)
         .clipped()
         .ignoresSafeArea()
     }
@@ -1008,6 +1037,7 @@ struct StripView: View {
     @AppStorage("stripBG") var bgStyle = "dark"   // none | dark | glass
     @AppStorage("stripColor") var color = "white"   // white | invert | auto
     @AppStorage("stripInvertBoost") var boost = 0.5
+    @AppStorage("lineOnly") var lineOnly = false
     var invert: Bool { color != "white" && InvertBackdrop.available }   // letters drawn from the screen behind
     @State private var grab: CGPoint?   // mouse position relative to the panel's corner while dragging
 
@@ -1032,7 +1062,7 @@ struct StripView: View {
                 // the first word tiny.)
                 let fs = 28 * sc * min(1, w * 0.96 / max(stripTextWidth(l.text, 28 * sc), 1))   // 4% spare: word gaps differ a bit from spaces
                 Group {
-                    if l.words.isEmpty { Text(l.text.isEmpty ? "♪" : l.text) } else { KaraokeText(line: l, m: m, size: fs, singleLine: true) }
+                    if l.words.isEmpty || lineOnly { Text(l.text.isEmpty ? "♪" : l.text) } else { KaraokeText(line: l, m: m, size: fs, singleLine: true) }
                 }
                 .font(.system(size: fs, weight: .bold))
                 .lineLimit(1).minimumScaleFactor(0.5)
@@ -1368,6 +1398,9 @@ struct LyricsPane: View {
     @AppStorage("edgeBlur") private var edgeBlur = true
     @AppStorage("blurArea") private var blurArea = 0.25
     @AppStorage("blurStrength") private var blurStrength = 0.5
+    @AppStorage("wordTapLag") private var wordTapLag = 0.2
+    @AppStorage("lineOnly") private var lineOnly = false
+    @AppStorage("wordBadge") private var wordBadge = true
     func set(_ v: Double) { global = (min(max(v, -2), 2) * 100).rounded() / 100 }
 
     var body: some View {
@@ -1396,6 +1429,22 @@ struct LyricsPane: View {
                     EmptyView()
                 } minimumValueLabel: { Image(systemName: "textformat.size.smaller") } maximumValueLabel: { Image(systemName: "textformat.size.larger") }
                     .padding(.leading, 36)
+            }
+            Section("Word-by-word") {
+                SettingRow(icon: "text.line.first.and.arrowtriangle.forward", title: "Line sync only",
+                           detail: "Highlight whole lines, even when a song has word timing. Less motion.") {
+                    Toggle("", isOn: $lineOnly).labelsHidden()
+                }
+                SettingRow(icon: "sparkles", title: "Show Word Synced badge",
+                           detail: "The colored badge under the player when a song has word timing.") {
+                    Toggle("", isOn: $wordBadge).labelsHidden()
+                }.disabled(lineOnly)
+            }
+            Section("Sync editor") {
+                SettingRow(icon: "hand.tap", title: "Word tap delay: \(String(format: "%.2f", wordTapLag))s",
+                           detail: "Taps land a moment after you hear the word. Each word tap is moved this much earlier to make up for it. Raise it if words keep running past the next line.") {
+                    Slider(value: $wordTapLag, in: 0...0.5, step: 0.05).frame(width: 200)
+                }
             }
             Section("Full screen") {
                 SettingRow(icon: "drop", title: "Blur lyrics near the top and bottom",
@@ -1491,6 +1540,8 @@ struct Controls: View {
     @ObservedObject var m: Model
     var spaceKey = true                // off while the editor is open so typing spaces works
     var big = false                    // Apple Music-style: shuffle, repeat, volume, remaining time
+    @AppStorage("lineOnly") var lineOnly = false
+    @AppStorage("wordBadge") var wordBadge = true
     var tint: Color?                   // slider color; nil = system accent
     @State private var drag: Double?   // scrub position while dragging; seek only on release
     @State private var vol: Double?    // volume while dragging; set only on release
@@ -1505,7 +1556,7 @@ struct Controls: View {
     }
 
     /// This song's offset (remembered per song). The all-songs offset lives in Settings.
-    var wordSynced: Bool { m.lines.contains { !$0.words.isEmpty } }
+    var wordSynced: Bool { wordBadge && !lineOnly && m.lines.contains { !$0.words.isEmpty } }
 
     var offsetControl: some View {
         HStack(spacing: 0) {
@@ -1774,6 +1825,7 @@ enum Drafts {
     @Published var wordOnly = false            // word pass for one line, from review
     @Published var fixing: Int?            // re-stamping one line from review
     @Published var selected: Int?          // last nudged line in review; ←/→ nudge it (else the playing line)
+    var focusLine: Int?                    // last line worked on; Review scrolls back to it when it reopens
     @Published var title = ""
     @Published var artist = ""
     @Published var album = ""
@@ -1891,12 +1943,30 @@ enum Drafts {
 
     /// Move one line's start and play from the new time, to hear if it lands on the first syllable.
     func nudge(_ i: Int, _ d: Double) {
-        selected = i
+        selected = i; focusLine = i
         let old = stamps[i]
         stamps[i] = max(0, stamps[i] + d)
         shiftWords(i, by: stamps[i] - old)   // the line's words move with it
         m.send(.seek(stamps[i]))
         if !m.playing { m.send(.playPause) }
+    }
+
+    /// Move only line i's words (not its start), and play from just before them to hear the result.
+    func nudgeWords(_ i: Int, _ d: Double) {
+        guard i < words.count, words[i].count > 1 || words[i].first?.end != nil else { return }
+        selected = i; focusLine = i
+        for j in words[i].indices {
+            if j > 0 { words[i][j].t = words[i][j].t.map { max(stamps[i], $0 + d) } }
+            words[i][j].end = words[i][j].end.map { max(stamps[i], $0 + d) }
+        }
+        m.send(.seek(max(0, stamps[i] - 0.5)))
+        if !m.playing { m.send(.playPause) }
+    }
+
+    /// Line i's words carry on past the next line's start, so they'd be cut off (late taps in fast parts).
+    func wordsOverrun(_ i: Int) -> Bool {
+        guard i + 1 < stamps.count, let w = timedWords(i) else { return false }
+        return (w.last?.start ?? 0) > stamps[i + 1] + 0.02
     }
 
     /// Back from a mid-sync preview: rewind to just before the last tapped line so tapping can continue.
@@ -1905,7 +1975,7 @@ enum Drafts {
         m.send(.seek(max(0, (stamps.last ?? 0) - 1)))
     }
 
-    func fix(_ i: Int) { fixing = i; phase = .sync; m.send(.seek(max(0, stamps[i] - 3))) }
+    func fix(_ i: Int) { focusLine = i; fixing = i; phase = .sync; m.send(.seek(max(0, stamps[i] - 3))) }
     func back() { if fixing != nil { fixing = nil; phase = done ? .review : .sync } else { phase = .text } }
 
     // Line fixes mid-sync. Each one also updates `text` so the plain lyrics stay in step.
@@ -1922,13 +1992,14 @@ enum Drafts {
         let s = s.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return }
         if let j = textLine(i) { editText { $0[j] = s } }
+        focusLine = i
         lines[i] = s
         if i < words.count { words[i] = [] }   // new text, new words: re-sync them
     }
 
     func deleteLine(_ i: Int) {
         if let j = textLine(i) { editText { $0.remove(at: j) } }
-        lines.remove(at: i); wordsRemove(i); selected = nil
+        lines.remove(at: i); wordsRemove(i); selected = nil; focusLine = max(0, i - 1)
         if i < stamps.count { stamps.remove(at: i) }
     }
 
@@ -1938,21 +2009,31 @@ enum Drafts {
         guard !s.isEmpty else { return }
         if let j = textLine(i) { editText { $0.insert(s, at: j + 1) } }
         let p = i + 1
-        lines.insert(s, at: p); wordsInsert(p); selected = nil
+        lines.insert(s, at: p); wordsInsert(p); selected = nil; focusLine = p
         if p < stamps.count || phase == .review { stamps.insert(stamps[i], at: p); fix(p) }
     }
     /// After syncing: a ♪ break right where playback is now, slotted in by time. Selected so ←/→ nudge it.
     func breakHere() {
         let t = m.position - m.global
         let p = stamps.firstIndex { $0 > t } ?? stamps.count
-        lines.insert(note, at: p); wordsInsert(p); stamps.insert(t, at: p); selected = p
+        lines.insert(note, at: p); wordsInsert(p); stamps.insert(t, at: p); selected = p; focusLine = p
     }
     /// A ♪ break after line i; you tap when the singing stops.
     func insertBreak(after i: Int) {
         let p = i + 1
-        lines.insert(note, at: p); wordsInsert(p); selected = nil
+        lines.insert(note, at: p); wordsInsert(p); selected = nil; focusLine = p
         if p < stamps.count || phase == .review { stamps.insert(stamps[i], at: p); fix(p) }
     }
+    /// Every line's words earlier/later; line starts stay.
+    func shiftAllWords(_ d: Double) {
+        for i in words.indices where lineWordsDone(i) {
+            for j in words[i].indices {
+                if j > 0 { words[i][j].t = words[i][j].t.map { max(stamps[i], $0 + d) } }
+                words[i][j].end = words[i][j].end.map { max(stamps[i], $0 + d) }
+            }
+        }
+    }
+
     func shift(_ d: Double) {
         stamps = stamps.map { max(0, $0 + d) }
         for i in words.indices { shiftWords(i, by: d) }
@@ -1970,10 +2051,17 @@ enum Drafts {
         }
     }
 
-    /// A line worth word-syncing: has lyrics and more than one word (the first word's time is the line's).
-    func wordable(_ i: Int) -> Bool { lines[i] != note && wordPieces(lines[i]).count > 1 }
+    /// A line worth word-syncing: has lyrics and more than one word (the first word's time is the line's), or
+    /// with line ends on, a single word, which may be held (it goes straight to the "end" step).
+    func wordable(_ i: Int) -> Bool {
+        guard lines[i] != note else { return false }
+        let n = wordPieces(lines[i]).count
+        return n > 1 || (n == 1 && !UserDefaults.standard.bool(forKey: "skipLineEnds"))
+    }
+    /// Every word timed. A one-word line has only its end to time, so it's done once that's recorded.
     func lineWordsDone(_ i: Int) -> Bool {
-        i < words.count && words[i].count > 1 && words[i].dropFirst().allSatisfy { $0.t != nil }
+        guard i < words.count, !words[i].isEmpty else { return false }
+        return words[i].count == 1 ? words[i][0].end != nil : words[i].dropFirst().allSatisfy { $0.t != nil }
     }
     var anyWords: Bool { lines.indices.contains { lineWordsDone($0) } }
     var allWords: Bool { let w = lines.indices.filter(wordable); return !w.isEmpty && w.allSatisfy(lineWordsDone) }
@@ -1981,7 +2069,7 @@ enum Drafts {
     /// The line's pieces, fresh unless it already has pieces for exactly this text (a pass left halfway).
     private func prepare(_ i: Int, fresh: Bool = false) {
         while words.count <= i { words.append([]) }
-        if fresh || words[i].map(\.text).joined() != lines[i] || words[i].count < 2 {
+        if fresh || words[i].map(\.text).joined() != lines[i] || words[i].isEmpty {
             words[i] = wordPieces(lines[i]).map { WordStamp(text: $0, t: nil) }
         }
     }
@@ -1992,9 +2080,11 @@ enum Drafts {
         if line == nil && allWords { words = [] }
         guard let i = line ?? lines.indices.first(where: { wordable($0) && !lineWordsDone($0) }) else { return }
         wordOnly = line != nil
+        focusLine = i
         prepare(i, fresh: line != nil)
         let first = words[i].indices.dropFirst().first { words[i][$0].t == nil } ?? 1   // resume a half-done line
         wcur = WordCursor(line: i, word: first)
+        endReachedAt = stamps[i]
         phase = .words
         m.send(.seek(max(0, (words[i][first - 1].t ?? stamps[i]) - 2)))
         if !m.playing { m.send(.playPause) }
@@ -2006,16 +2096,25 @@ enum Drafts {
     /// held last word stops. Not tapped, it moves on by itself when the next line starts (see `tick`).
     func wordTap() {
         guard var c = wcur, !songChanged else { return }
-        let now = m.position - m.global
+        // Taps land a beat after the sound (reaction time). Lines get corrected by ear when nudged; words don't, so
+        // they came out ~0.2s late and the last word ran past the next line (measured: +0.05…0.22s). Take it off.
+        let lag = UserDefaults.standard.object(forKey: "wordTapLag") as? Double ?? 0.2
+        let now = m.position - m.global - lag
         let n = words[c.line].count
+        if c.word == n && UserDefaults.standard.bool(forKey: "skipLineEnds") { nextWordLine(after: c.line); return }   // turned off mid-line
         if c.word == n {   // end marker
             // A tap in the grace period after the next line began still counts, capped at that line's start.
-            let cap = c.line + 1 < stamps.count ? stamps[c.line + 1] : now
-            words[c.line][n - 1].end = max(min(now, cap), words[c.line][n - 1].t ?? stamps[c.line])
+            // (Only when the next line starts after this last word: fast songs overlap, seen next line 88.28 < word 89.64.)
+            let last = words[c.line][n - 1].t ?? stamps[c.line]
+            let next = c.line + 1 < stamps.count ? stamps[c.line + 1] : .infinity
+            words[c.line][n - 1].end = max(next > last ? min(now, next) : now, last)
             nextWordLine(after: c.line); return
         }
         words[c.line][c.word].t = max(stamps[c.line], now)
         c.word += 1
+        if c.word == n { endReachedAt = now }
+        // Line ends off (fast songs): straight on to the next line after the last word, like before.
+        if c.word == n && UserDefaults.standard.bool(forKey: "skipLineEnds") { nextWordLine(after: c.line); return }
         wcur = c
     }
 
@@ -2025,14 +2124,18 @@ enum Drafts {
         }
         prepare(n)
         wcur = WordCursor(line: n, word: 1)
+        if words[n].count == 1 { endReachedAt = m.position - m.global }   // one-word line: straight onto "end"
     }
 
     /// Waiting on the end marker and the next line started over a second ago: the last word wasn't held. Move on.
     /// (Right at its start was too soon: reaching for ↩ as the note stops often lands just after.)
+    /// The grace runs from whichever is later: the next line starting, or reaching "end" (in fast songs the next
+    /// line can start before this one's words are done; measured: it ended the pass mid-line).
     private var ticker: Timer?
+    private var endReachedAt = 0.0
     private func tick() {
         guard phase == .words, let c = wcur, c.word == words[c.line].count, c.line + 1 < stamps.count,
-              m.position - m.global >= stamps[c.line + 1] + 1.2 else { return }
+              m.position - m.global >= max(stamps[c.line + 1], endReachedAt) + 1.2 else { return }
         nextWordLine(after: c.line)
     }
 
@@ -2040,11 +2143,18 @@ enum Drafts {
     func wordUndo() {
         guard var c = wcur else { return }
         if c.word > 1 { c.word -= 1 }
-        else if !wordOnly, let p = lines.indices.last(where: { $0 < c.line && lineWordsDone($0) }) {
+        else if !wordOnly, let p = lines.indices.last(where: {
+            $0 < c.line && wordable($0) && (lineWordsDone($0) || ($0 < words.count && words[$0].count == 1))   // or a one-word line passed untimed
+        }) {
             words[p][words[p].count - 1].end = nil
-            wcur = WordCursor(line: p, word: words[p].count)   // back onto that line's end marker
-            m.send(.seek(max(0, (words[p].last?.t ?? stamps[p]) - 1)))
-            return
+            if UserDefaults.standard.bool(forKey: "skipLineEnds") {
+                c = WordCursor(line: p, word: words[p].count - 1)   // line ends off: back to that line's last word
+            } else {
+                wcur = WordCursor(line: p, word: words[p].count)   // back onto that line's end marker
+                endReachedAt = words[p].last?.t ?? stamps[p]
+                m.send(.seek(max(0, (words[p].last?.t ?? stamps[p]) - 1)))
+                return
+            }
         }
         else { return }
         words[c.line][c.word].t = nil; words[c.line][c.word].end = nil
@@ -2063,7 +2173,9 @@ enum Drafts {
         wcur = WordCursor(line: n, word: 1)
     }
 
-    func finishWords() { wcur = nil; wordOnly = false; phase = .review; ticker?.invalidate(); ticker = nil }
+    func finishWords() {
+        if let c = wcur { focusLine = c.line }
+        wcur = nil; wordOnly = false; phase = .review; ticker?.invalidate(); ticker = nil }
 
     /// Line i's words with times, only when every word is tapped.
     func timedWords(_ i: Int) -> [(start: Double, text: String, end: Double?)]? {
@@ -2145,6 +2257,7 @@ struct EditorView: View {
     @State private var editIndex: Int?      // line being edited (or inserted after)
     @State private var inserting = false
     @State private var importing = false
+    @AppStorage("skipLineEnds") private var skipLineEnds = false   // word pass: no "end" step (fast songs)
     @State private var draft = ""
     @FocusState private var field: String?  // a song-info field is being typed in: arrow keys move the cursor there
 
@@ -2155,6 +2268,10 @@ struct EditorView: View {
             Button("Insert ♪ break below") { e.insertBreak(after: i) }
             if e.phase == .review && e.wordable(i) {
                 Button(e.lineWordsDone(i) ? "Re-sync Words in This Line" : "Sync Words in This Line") { e.startWords(line: i) }
+            }
+            if e.phase == .review && e.lineWordsDone(i) {
+                Button("Words 0.1s Earlier (⌥←)") { e.nudgeWords(i, -0.1) }
+                Button("Words 0.1s Later (⌥→)") { e.nudgeWords(i, 0.1) }
             }
             Divider()
             Button("Delete line", role: .destructive) { e.deleteLine(i) }
@@ -2206,6 +2323,11 @@ struct EditorView: View {
         }
     }
 
+    func wordNudge(_ d: Double) {
+        let i = e.selected ?? e.playingLine
+        if e.stamps.indices.contains(i) { e.nudgeWords(i, d) }
+    }
+
     func arrowNudge(_ d: Double) {
         let i = e.selected ?? e.playingLine
         if e.stamps.indices.contains(i) { e.nudge(i, d) }
@@ -2251,9 +2373,12 @@ struct EditorView: View {
             Text(e.lines[i])
                 .font(.system(size: 16, weight: highlight ? .bold : .regular))
                 .foregroundStyle(highlight ? Color.primary : Color.secondary)
-            if e.lineWordsDone(i) {
+            if e.wordsOverrun(i) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    .help("These words run past the next line's start, so the end gets cut off. Select the line and press ⌥← to move its words earlier.")
+            } else if e.lineWordsDone(i) {
                 Image(systemName: "text.word.spacing").font(.caption).foregroundStyle(Color.accentColor)
-                    .help("Word synced")
+                    .help("Word synced. ⌥←/⌥→ move just the words.")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2310,7 +2435,7 @@ struct EditorView: View {
     var wordsPhase: some View {
         VStack(alignment: .leading, spacing: 8) {
             hint(e.wordOnly ? "Re-syncing this line's words. Press ↩ the moment each highlighted word starts."
-                 : "Word sync (optional): press ↩ (or Tap) the moment each highlighted word starts. Each line's first word already has its time. On \"end\", press ↩ when a held last word stops, or just wait. ⌫ steps back.")
+                 : "Word sync (optional): press ↩ (or Tap) the moment each highlighted word starts. Each line's first word already has its time." + (skipLineEnds ? "" : " On \"end\", press ↩ when a held last word stops, or just wait.") + " ⌫ steps back.")
             if let c = e.wcur {
                 Spacer()
                 VStack(alignment: .leading, spacing: 14) {
@@ -2330,13 +2455,13 @@ struct EditorView: View {
                                 .padding(.trailing, w.text.last?.isWhitespace == true ? 2 : -6)   // pieces of one word stay close
                         }
                         let atEnd = c.word == e.words[c.line].count
-                        Label("end", systemImage: "stop.fill")
+                        if !skipLineEnds { Label("end", systemImage: "stop.fill")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(atEnd ? Color.white : Color.secondary.opacity(0.5))
                             .padding(.horizontal, 7).padding(.vertical, 3)
                             .background(Capsule().fill(atEnd ? Color.accentColor : Color.secondary.opacity(0.12)))
                             .padding(.leading, 6).padding(.top, 6)
-                            .help("Press ↩ when the last word stops, to time a held note. Or just wait: it moves on when the next line starts.")
+                            .help("Press ↩ when the last word stops, to time a held note. Or just wait: it moves on when the next line starts.") }
                     }
                     .animation(.easeOut(duration: 0.12), value: c)
                     if c.line + 1 < e.lines.count {
@@ -2351,6 +2476,9 @@ struct EditorView: View {
                 Button("Done") { e.finishWords() }.help("Back to Review. Finished lines keep their word timing.")
                 Button("Undo ⌫") { e.wordUndo() }.keyboardShortcut(.delete, modifiers: [])
                 Button("Skip Line") { e.skipWordLine() }.help("Leave this line line-synced")
+                Toggle("Line ends", isOn: Binding(get: { !skipLineEnds }, set: { skipLineEnds = !$0 }))
+                    .toggleStyle(.checkbox)
+                    .help("On: after each line's last word, ↩ on \"end\" times a held note. Off: go straight to the next line, for fast songs.")
                 Spacer()
                 if let c = e.wcur {
                     let all = e.lines.indices.filter(e.wordable)
@@ -2366,7 +2494,8 @@ struct EditorView: View {
 
     var reviewPhase: some View {
         VStack(alignment: .leading, spacing: 8) {
-            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text or add a ♪ break. ←/→ nudge the last nudged (or playing) line, ⇧ for 0.5s.")
+            hint("Step 3: play it back and watch. Click any line to re-sync just that one, right-click to fix its text or add a ♪ break. ←/→ nudge the last nudged (or playing) line, ⇧ for 0.5s, ⌥ to move just its words.")
+            ScrollViewReader { proxy in
             TimelineView(.periodic(from: .now, by: 0.1)) { _ in
                 let cur = e.playingLine
                 ScrollView {
@@ -2380,10 +2509,18 @@ struct EditorView: View {
                     }
                 }
             }
+            // Back from re-syncing a line or its words (or any edit): where you were, not the top.
+            .onAppear { if let f = e.focusLine { DispatchQueue.main.async { proxy.scrollTo(f, anchor: .center) } } }   // after the lazy rows exist
+            }
             HStack(spacing: 6) {
                 Text("Shift all:").font(.caption).foregroundStyle(.secondary)
                 Button("−0.1s") { e.shift(-0.1) }
                 Button("+0.1s") { e.shift(0.1) }
+                if e.anyWords {
+                    Text("Words:").font(.caption).foregroundStyle(.secondary).padding(.leading, 6)
+                    Button("−0.1s") { e.shiftAllWords(-0.1) }.help("Every line's words 0.1s earlier; lines stay put")
+                    Button("+0.1s") { e.shiftAllWords(0.1) }.help("Every line's words 0.1s later; lines stay put")
+                }
                 Spacer()
                 Button("♪ Here") { e.breakHere() }.help("Add an instrumental break where the song is playing now")
                 Button(e.allWords ? "Redo Words" : e.anyWords ? "Continue Words ▶" : "Sync Words ▶") { e.startWords() }
@@ -2401,6 +2538,10 @@ struct EditorView: View {
                     Button("") { arrowNudge(0.1) }.keyboardShortcut(.rightArrow, modifiers: [])
                     Button("") { arrowNudge(-0.5) }.keyboardShortcut(.leftArrow, modifiers: .shift)
                     Button("") { arrowNudge(0.5) }.keyboardShortcut(.rightArrow, modifiers: .shift)
+                    Button("") { wordNudge(-0.1) }.keyboardShortcut(.leftArrow, modifiers: .option)
+                    Button("") { wordNudge(0.1) }.keyboardShortcut(.rightArrow, modifiers: .option)
+                    Button("") { wordNudge(-0.5) }.keyboardShortcut(.leftArrow, modifiers: [.option, .shift])
+                    Button("") { wordNudge(0.5) }.keyboardShortcut(.rightArrow, modifiers: [.option, .shift])
                 }
                 .disabled(field != nil).opacity(0).frame(width: 0, height: 0)
             }
